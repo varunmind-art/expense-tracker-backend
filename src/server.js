@@ -877,10 +877,11 @@ app.post(
       const normSource = rawSource === '' ? null : rawSource.toUpperCase();
       const normExternalRef = rawRef === '' ? null : rawRef;
 
-      const normChannel =
-        typeof paymentChannel === 'string' && paymentChannel.trim() !== ''
-          ? paymentChannel.trim().toUpperCase().slice(0, 24)
-          : null;
+      const mode = normalisePaymentMode(paymentChannel);
+      if (!mode.ok) {
+        return res.status(400).json({ error: mode.error });
+      }
+      const normChannel = mode.value;
 
       // P0-8: the category must belong to the authenticated user. A foreign id
       // and a nonexistent one both yield the same 400, so the response cannot be
@@ -1030,6 +1031,11 @@ app.put(
         }
       }
 
+      const updateMode = normalisePaymentMode(paymentChannel);
+      if (!updateMode.ok) {
+        return res.status(400).json({ error: updateMode.error });
+      }
+
       const rawMerchant =
         merchant !== undefined
           ? normaliseMerchant(merchant)
@@ -1065,11 +1071,7 @@ app.put(
                 accountId || null,
             }),
             ...(paymentChannel !== undefined && {
-              paymentChannel:
-                typeof paymentChannel === 'string' &&
-                paymentChannel.trim() !== ''
-                  ? paymentChannel.trim().toUpperCase().slice(0, 24)
-                  : null,
+              paymentChannel: updateMode.value,
             }),
           },
           include: {
@@ -7563,6 +7565,42 @@ app.get('/api/payment-accounts', authenticateToken, async (req, res) => {
     res.status(500).json({ error: 'Failed to load payment accounts.' });
   }
 });
+
+
+// Payment modes accepted from the web form and the Android app. The column is
+// Expense.paymentChannel; "payment mode" is the same concept and reuses it
+// rather than adding a duplicate field.
+const PAYMENT_MODES = ['UPI', 'CARD', 'DEBIT_CARD', 'BANK_TRANSFER', 'CASH', 'WALLET', 'OTHER'];
+
+const PAYMENT_MODE_ALIASES = {
+  'CREDIT CARD': 'CARD',
+  'CREDIT CARD (DIRECT)': 'CARD',
+  'CREDIT_CARD': 'CARD',
+  'CARD': 'CARD',
+  'DEBIT CARD': 'DEBIT_CARD',
+  'DEBIT_CARD': 'DEBIT_CARD',
+  'BANK TRANSFER': 'BANK_TRANSFER',
+  'BANK_TRANSFER': 'BANK_TRANSFER',
+  'NETBANKING': 'BANK_TRANSFER',
+  'CASH': 'CASH',
+  'WALLET': 'WALLET',
+  'UPI': 'UPI',
+  'OTHER': 'OTHER',
+};
+
+/**
+ * @returns {{ok: boolean, value?: string|null, error?: string}}
+ */
+const normalisePaymentMode = (value) => {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false, error: 'Payment mode must be a string.' };
+  const trimmed = value.trim();
+  if (trimmed === '') return { ok: true, value: null };
+  const key = trimmed.toUpperCase();
+  const mapped = PAYMENT_MODE_ALIASES[key] || (PAYMENT_MODES.includes(key) ? key : null);
+  if (!mapped) return { ok: false, error: 'Invalid payment mode.' };
+  return { ok: true, value: mapped };
+};
 
 const START_SERVER = require.main === module;
 

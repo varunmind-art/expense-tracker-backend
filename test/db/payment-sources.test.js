@@ -258,3 +258,81 @@ test('payment accounts summary exposes tracked spending and card due', async () 
   assert.equal(card.trackedSpending, 190);
   assert.equal(card.statementDue, 600);
 });
+
+test('manual entry accepts a payment mode and normalises the label', async () => {
+  const res = await api('POST', '/api/expenses', {
+    body: {
+      amount: '42.00',
+      date: '2026-10-24',
+      merchant: `${PREFIX}Manual swipe`,
+      type: 'EXPENSE',
+      categoryId: ID.catAExpense,
+      accountId: cardId,
+      paymentChannel: 'Credit Card (direct)',
+    },
+  });
+  assert.equal(res.status, 201, res.text);
+  // The label is stored as the canonical code.
+  assert.equal(res.json.paymentChannel, 'CARD');
+
+  const updated = await api('PUT', `/api/expenses/${res.json.id}`, {
+    body: {
+      amount: '42.00',
+      date: '2026-10-24',
+      merchant: `${PREFIX}Manual swipe`,
+      categoryId: ID.catAExpense,
+      accountId: bankId,
+      paymentChannel: 'CASH',
+    },
+  });
+  assert.equal(updated.status, 200, updated.text);
+  assert.equal(updated.json.paymentChannel, 'CASH');
+  assert.equal(updated.json.accountId, bankId);
+
+  await prisma.expense.delete({ where: { id: res.json.id } });
+});
+
+test('an invalid payment mode is rejected', async () => {
+  const res = await api('POST', '/api/expenses', {
+    body: {
+      amount: '10.00',
+      date: '2026-10-24',
+      merchant: `${PREFIX}Bad mode`,
+      type: 'EXPENSE',
+      categoryId: ID.catAExpense,
+      paymentChannel: 'Barter',
+    },
+  });
+  assert.equal(res.status, 400);
+});
+
+test('a historical expense keeps its mode unspecified', async () => {
+  const res = await api('POST', '/api/expenses', {
+    body: {
+      amount: '15.00',
+      date: '2026-10-24',
+      merchant: `${PREFIX}Legacy`,
+      type: 'EXPENSE',
+      categoryId: ID.catAExpense,
+    },
+  });
+  assert.equal(res.status, 201, res.text);
+  assert.equal(res.json.paymentChannel, null);
+  assert.equal(res.json.accountId, null);
+  await prisma.expense.delete({ where: { id: res.json.id } });
+});
+
+test('a foreign funding account is rejected on manual entry', async () => {
+  const res = await api('POST', '/api/expenses', {
+    body: {
+      amount: '10.00',
+      date: '2026-10-24',
+      merchant: `${PREFIX}Foreign`,
+      type: 'EXPENSE',
+      categoryId: ID.catAExpense,
+      accountId: ID.accountB1,
+      paymentChannel: 'UPI',
+    },
+  });
+  assert.equal(res.status, 400);
+});
