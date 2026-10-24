@@ -848,6 +848,7 @@ app.post(
         accountId,
         source,
         externalRef,
+        paymentChannel,
       } = req.body;
 
       // Idempotency: a client (the Android app) may supply an externalRef scoped
@@ -875,6 +876,11 @@ app.post(
 
       const normSource = rawSource === '' ? null : rawSource.toUpperCase();
       const normExternalRef = rawRef === '' ? null : rawRef;
+
+      const normChannel =
+        typeof paymentChannel === 'string' && paymentChannel.trim() !== ''
+          ? paymentChannel.trim().toUpperCase().slice(0, 24)
+          : null;
 
       // P0-8: the category must belong to the authenticated user. A foreign id
       // and a nonexistent one both yield the same 400, so the response cannot be
@@ -940,6 +946,7 @@ app.post(
               accountId || null,
             source: normSource,
             externalRef: normExternalRef,
+            paymentChannel: normChannel,
           },
           include: {
             category: true,
@@ -988,6 +995,7 @@ app.put(
         receiptUrl,
         type,
         accountId,
+        paymentChannel,
       } = req.body;
 
       // P0-8: the category must belong to the authenticated user. A foreign id
@@ -1055,6 +1063,13 @@ app.put(
             ...(accountId !== undefined && {
               accountId:
                 accountId || null,
+            }),
+            ...(paymentChannel !== undefined && {
+              paymentChannel:
+                typeof paymentChannel === 'string' &&
+                paymentChannel.trim() !== ''
+                  ? paymentChannel.trim().toUpperCase().slice(0, 24)
+                  : null,
             }),
           },
           include: {
@@ -7150,10 +7165,410 @@ app.get(
 
 // Only bind a port when run directly. Importing the module (integration tests)
 // must not open a listener.
+// ==========================================
+// 20. PAYMENT SOURCES, CARD STATEMENTS, TRANSFERS
+// ==========================================
+
+/** Money maths in paise so sums never drift. */
+const psrcPaise = (value) => Math.round(Number(value || 0) * 100);
+const psrcFrom = (paise) => Number((paise / 100).toFixed(2));
+
+/** The billing cycle containing `reference`, given a cycle day (1-28). */
+const psrcCycleBounds = (cycleDay, reference) => {
+  const day = Number.isInteger(cycleDay) && cycleDay >= 1 && cycleDay <= 28 ? cycleDay : 1;
+  const d = new Date(reference);
+  const year = d.getUTCFullYear();
+  const month = d.getUTCMonth();
+
+  let start = new Date(Date.UTC(year, month, day));
+  if (d.getUTCDate() < day) start = new Date(Date.UTC(year, month - 1, day));
+  const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, day));
+  const previousStart = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() - 1, day));
+  return { start, end, previousStart };
+};
+
+const psrcMonthKey = (date) => {
+  const d = new Date(date);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+};
+
+app.patch(
+  '/api/accounts/:id/card-settings',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const account = await getOwnedAccount(req.user.id, req.params.id);
+      if (!account) return res.status(404).json({ error: 'Account not found.' });
+
+      const parseDay = (value) =>
+        value === null || value === undefined || value === ''
+          ? null
+          : Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= 28
+            ? Number(value)
+            : undefined;
+
+      const cycleDay = parseDay(req.body.billingCycleDay);
+      const dueDay = parseDay(req.body.paymentDueDay);
+      if (cycleDay === undefined || dueDay === undefined) {
+        return res.status(400).json({ error: 'Billing cycle and due day must be 1-28.' });
+      }
+
+      const updated = await prisma.account.update({
+        where: { id: account.id },
+        data: { billingCycleDay: cycleDay, paymentDueDay: dueDay },
+      });
+      res.json(updated);
+    } catch (error) {
+      console.error('Card settings error:', error);
+      res.status(500).json({ error: 'Failed to update card settings.' });
+    }
+  }
+);
+
+/**
+ * Account-level spending, and for a card the statement position.
+ *
+ * Everything here is "tracked": the app has no bank feed, so a calculated figure
+ * is never presented as a bank-confirmed outstanding balance.
+ */
+app.get(
+  '/api/accounts/:id/overview',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const account = await getOwnedAccount(req.user.id, req.params.id);
+      if (!account) return res.status(404).json({ error: 'Account not found.' });
+
+      const isCard = account.type === 'CREDIT_CARD';
+      const now = new Date();
+
+      const [expenses, transfers, statements] = await Promise.all([
+        prisma.expense.findMany({
+          where: { userId: req.user.id, accountId: account.id, type: 'EXPENSE' },
+          include: { category: true },
+          orderBy: { date: 'desc' },
+        }),
+        prisma.accountTransfer.findMany({
+          where: { userId: req.user.id, OR: [{ fromAccountId: account.id }, { toAccountId: account.id }] },
+          orderBy: { date: 'desc' },
+        }),
+        isCard
+          ? prisma.cardStatement.findMany({
+              where: { userId: req.user.id, accountId: account.id },
+              orderBy: { periodEnd: 'desc' },
+            })
+          : Promise.resolve([]),
+      ]);
+
+      const totalPaise = expenses.reduce((sum, e) => sum + psrcPaise(e.amount), 0);
+
+      const byCategoryMap = new Map();
+      const byMonthMap = new Map();
+      for (const expense of expenses) {
+        const key = expense.categoryId;
+        const bucket = byCategoryMap.get(key) || {
+          categoryId: key,
+          name: expense.category?.name || 'Uncategorised',
+          paise: 0,
+        };
+        bucket.paise += psrcPaise(expense.amount);
+        byCategoryMap.set(key, bucket);
+
+        const month = psrcMonthKey(expense.date);
+        byMonthMap.set(month, (byMonthMap.get(month) || 0) + psrcPaise(expense.amount));
+      }
+
+      const cycle = psrcCycleBounds(account.billingCycleDay, now);
+      const inCycle = (start, end) =>
+        expenses
+          .filter((e) => new Date(e.date) >= start && new Date(e.date) < end)
+          .reduce((sum, e) => sum + psrcPaise(e.amount), 0);
+
+      const latest = statements[0] || null;
+      let statement = null;
+
+      if (latest) {
+        const paidPaise = transfers
+          .filter((t) => t.statementId === latest.id)
+          .reduce((sum, t) => sum + psrcPaise(t.amount), 0);
+        const duePaise = Math.max(0, psrcPaise(latest.amount) - paidPaise);
+        statement = {
+          id: latest.id,
+          periodStart: latest.periodStart,
+          periodEnd: latest.periodEnd,
+          statementDate: latest.statementDate,
+          dueDate: latest.dueDate,
+          amount: psrcFrom(psrcPaise(latest.amount)),
+          paid: psrcFrom(paidPaise),
+          remaining: psrcFrom(duePaise),
+          reference: latest.reference,
+          note: latest.note,
+        };
+      }
+
+      // Billed = spending up to the last statement period end; unbilled = after it.
+      const billedPaise = latest
+        ? expenses
+            .filter((e) => new Date(e.date) <= new Date(latest.periodEnd))
+            .reduce((sum, e) => sum + psrcPaise(e.amount), 0)
+        : 0;
+
+      const cardPayments = transfers
+        .filter((t) => t.toAccountId === account.id)
+        .map((t) => ({
+          id: t.id,
+          date: t.date,
+          amount: psrcFrom(psrcPaise(t.amount)),
+          fromAccountId: t.fromAccountId,
+          statementId: t.statementId,
+          reference: t.reference,
+          status: t.status,
+        }));
+
+      const bankSettlements = transfers
+        .filter((t) => t.fromAccountId === account.id && t.toAccountId !== account.id)
+        .map((t) => ({
+          id: t.id,
+          date: t.date,
+          amount: psrcFrom(psrcPaise(t.amount)),
+          toAccountId: t.toAccountId,
+          statementId: t.statementId,
+          reference: t.reference,
+          status: t.status,
+        }));
+
+      res.json({
+        account,
+        type: account.type,
+        currency: account.currency || 'INR',
+        // Never labelled as a bank-confirmed balance.
+        trackedSpending: psrcFrom(totalPaise),
+        expenseCount: expenses.length,
+        byCategory: [...byCategoryMap.values()]
+          .map((c) => ({ categoryId: c.categoryId, name: c.name, amount: psrcFrom(c.paise) }))
+          .sort((a, b) => b.amount - a.amount),
+        byMonth: [...byMonthMap.entries()]
+          .map(([month, paise]) => ({ month, amount: psrcFrom(paise) }))
+          .sort((a, b) => a.month.localeCompare(b.month)),
+        currentCycle: {
+          start: cycle.start,
+          end: cycle.end,
+          amount: psrcFrom(inCycle(cycle.start, cycle.end)),
+        },
+        previousCycle: {
+          start: cycle.previousStart,
+          end: cycle.start,
+          amount: psrcFrom(inCycle(cycle.previousStart, cycle.start)),
+        },
+        billed: psrcFrom(billedPaise),
+        unbilled: psrcFrom(totalPaise - billedPaise),
+        statement,
+        statements: statements.map((s) => ({
+          id: s.id,
+          periodStart: s.periodStart,
+          periodEnd: s.periodEnd,
+          statementDate: s.statementDate,
+          dueDate: s.dueDate,
+          amount: psrcFrom(psrcPaise(s.amount)),
+          reference: s.reference,
+          note: s.note,
+        })),
+        cardPayments,
+        bankSettlements,
+        transactions: expenses.slice(0, 100).map((e) => ({
+          id: e.id,
+          date: e.date,
+          amount: psrcFrom(psrcPaise(e.amount)),
+          merchant: e.merchant,
+          note: e.note,
+          category: e.category?.name || null,
+          paymentChannel: e.paymentChannel,
+        })),
+      });
+    } catch (error) {
+      console.error('Account overview error:', error);
+      res.status(500).json({ error: 'Failed to build the account overview.' });
+    }
+  }
+);
+
+app.get('/api/card-statements', authenticateToken, async (req, res) => {
+  try {
+    const where = { userId: req.user.id };
+    if (req.query.accountId) where.accountId = req.query.accountId;
+    const statements = await prisma.cardStatement.findMany({
+      where,
+      orderBy: { periodEnd: 'desc' },
+    });
+    res.json(statements);
+  } catch (error) {
+    console.error('List statements error:', error);
+    res.status(500).json({ error: 'Failed to list statements.' });
+  }
+});
+
+app.post('/api/card-statements', authenticateToken, async (req, res) => {
+  try {
+    const { accountId, periodStart, periodEnd, statementDate, dueDate, amount, reference, note } = req.body;
+
+    const account = await getOwnedAccount(req.user.id, accountId);
+    if (!account) return res.status(404).json({ error: 'Account not found.' });
+    if (account.type !== 'CREDIT_CARD') {
+      return res.status(400).json({ error: 'Statements are only supported for credit cards.' });
+    }
+
+    const dates = [periodStart, periodEnd, statementDate, dueDate].map((d) => new Date(d));
+    if (dates.some((d) => Number.isNaN(d.getTime()))) {
+      return res.status(400).json({ error: 'Invalid statement dates.' });
+    }
+    const value = Number(amount);
+    if (!Number.isFinite(value) || value <= 0) {
+      return res.status(400).json({ error: 'Statement amount must be positive.' });
+    }
+
+    const statement = await prisma.cardStatement.create({
+      data: {
+        userId: req.user.id,
+        accountId: account.id,
+        periodStart: dates[0],
+        periodEnd: dates[1],
+        statementDate: dates[2],
+        dueDate: dates[3],
+        amount: value,
+        reference: reference?.trim() || null,
+        note: note?.trim() || null,
+      },
+    });
+    res.status(201).json(statement);
+  } catch (error) {
+    console.error('Create statement error:', error);
+    res.status(500).json({ error: 'Failed to record the statement.' });
+  }
+});
+
+app.get('/api/account-transfers', authenticateToken, async (req, res) => {
+  try {
+    const transfers = await prisma.accountTransfer.findMany({
+      where: { userId: req.user.id },
+      orderBy: { date: 'desc' },
+    });
+    res.json(transfers);
+  } catch (error) {
+    console.error('List transfers error:', error);
+    res.status(500).json({ error: 'Failed to list transfers.' });
+  }
+});
+
+/**
+ * Records a settlement between the user's own accounts (e.g. paying the card bill
+ * from the bank). This is never an Expense and never touches spending totals.
+ */
+app.post('/api/account-transfers', authenticateToken, async (req, res) => {
+  try {
+    const { fromAccountId, toAccountId, date, amount, statementId, reference, note, status } = req.body;
+
+    const [from, to] = await Promise.all([
+      getOwnedAccount(req.user.id, fromAccountId),
+      getOwnedAccount(req.user.id, toAccountId),
+    ]);
+    if (!from || !to) return res.status(404).json({ error: 'Account not found.' });
+    if (from.id === to.id) {
+      return res.status(400).json({ error: 'Transfer accounts must differ.' });
+    }
+
+    const when = new Date(date);
+    if (Number.isNaN(when.getTime())) return res.status(400).json({ error: 'Invalid date.' });
+
+    const value = Number(amount);
+    if (!Number.isFinite(value) || value <= 0) {
+      return res.status(400).json({ error: 'Amount must be positive.' });
+    }
+
+    if (statementId) {
+      const statement = await prisma.cardStatement.findFirst({
+        where: { id: statementId, userId: req.user.id },
+      });
+      if (!statement) return res.status(404).json({ error: 'Statement not found.' });
+    }
+
+    const transfer = await prisma.accountTransfer.create({
+      data: {
+        userId: req.user.id,
+        fromAccountId: from.id,
+        toAccountId: to.id,
+        date: when,
+        amount: value,
+        statementId: statementId || null,
+        reference: reference?.trim() || null,
+        note: note?.trim() || null,
+        status: status === 'PENDING' ? 'PENDING' : 'CONFIRMED',
+      },
+    });
+    res.status(201).json(transfer);
+  } catch (error) {
+    if (error.code === 'P2002') {
+      return res.status(409).json({ error: 'This payment was already recorded.', code: 'DUPLICATE_TRANSFER' });
+    }
+    console.error('Create transfer error:', error);
+    res.status(500).json({ error: 'Failed to record the payment.' });
+  }
+});
+
+/** Compact payment-account summary used by the Android companion. */
+app.get('/api/payment-accounts', authenticateToken, async (req, res) => {
+  try {
+    const accounts = await prisma.account.findMany({
+      where: { userId: req.user.id, isActive: true },
+      orderBy: [{ type: 'asc' }, { name: 'asc' }],
+    });
+
+    const summaries = await Promise.all(
+      accounts.map(async (account) => {
+        const expenses = await prisma.expense.findMany({
+          where: { userId: req.user.id, accountId: account.id, type: 'EXPENSE' },
+        });
+        const tracked = expenses.reduce((sum, e) => sum + Math.round(Number(e.amount) * 100), 0);
+
+        let due = null;
+        if (account.type === 'CREDIT_CARD') {
+          const statement = await prisma.cardStatement.findFirst({
+            where: { userId: req.user.id, accountId: account.id },
+            orderBy: { periodEnd: 'desc' },
+          });
+          if (statement) {
+            const payments = await prisma.accountTransfer.findMany({
+              where: { userId: req.user.id, statementId: statement.id },
+            });
+            const paid = payments.reduce((sum, t) => sum + Math.round(Number(t.amount) * 100), 0);
+            due = Math.max(0, Math.round(Number(statement.amount) * 100) - paid) / 100;
+          }
+        }
+
+        return {
+          id: account.id,
+          name: account.name,
+          type: account.type,
+          institution: account.institution,
+          last4: account.last4,
+          currency: account.currency,
+          trackedSpending: tracked / 100,
+          statementDue: due,
+        };
+      })
+    );
+
+    res.json({ accounts: summaries });
+  } catch (error) {
+    console.error('Payment accounts error:', error);
+    res.status(500).json({ error: 'Failed to load payment accounts.' });
+  }
+});
+
 const START_SERVER = require.main === module;
 
 if (START_SERVER) {
-  app.listen(PORT, () => {
+  
+app.listen(PORT, () => {
   console.log(
     `Server running on port ${PORT}`
   );

@@ -17,15 +17,17 @@ model User {
   gmailRefreshToken String?
   tokenVersion      Int      @default(0)
 
-  categories     Category[]
-  expenses       Expense[]
-  budgets        Budget[]
-  recurringRules RecurringRule[]
-  pendingImports PendingImport[]
-  incomes        Income[]
-  merchants      Merchant[]
-  accounts       Account[]
-  loans          Loan[]
+  categories       Category[]
+  expenses         Expense[]
+  budgets          Budget[]
+  recurringRules   RecurringRule[]
+  pendingImports   PendingImport[]
+  incomes          Income[]
+  merchants        Merchant[]
+  accounts         Account[]
+  loans            Loan[]
+  cardStatements   CardStatement[]
+  accountTransfers AccountTransfer[]
 }
 
 model Category {
@@ -66,6 +68,10 @@ model Expense {
   // `externalRef` is the client's idempotency key, unique per user and source.
   source      String?
   externalRef String?
+
+  // How the money moved (UPI, CARD, CASH...). The funding account stays in
+  // accountId; this is the channel, not the category and not the instrument.
+  paymentChannel String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -160,6 +166,14 @@ model Account {
   incomes      Income[]
   loans        Loan[]
   emiSchedules LoanEmiSchedule[]
+
+  // Credit-card statement configuration (nullable: never invented).
+  billingCycleDay Int?
+  paymentDueDay   Int?
+
+  statements    CardStatement[]
+  transfersFrom AccountTransfer[] @relation("TransferFrom")
+  transfersTo   AccountTransfer[] @relation("TransferTo")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -350,4 +364,59 @@ model LoanPayment {
 
   @@unique([loanId, externalRef])
   @@index([loanId])
+}
+
+/// An official card statement entered by the user. Absence of one means the app
+/// only knows *tracked* spending, never a bank-confirmed outstanding amount.
+model CardStatement {
+  id        String  @id @default(cuid())
+  userId    String
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accountId String
+  account   Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  periodStart   DateTime
+  periodEnd     DateTime
+  statementDate DateTime
+  dueDate       DateTime
+  amount        Decimal  @db.Decimal(10, 2)
+  reference     String?
+  note          String?
+
+  transfers AccountTransfer[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, accountId])
+}
+
+/// A movement between the user's own accounts — e.g. paying the credit-card bill
+/// from the bank account. This is a settlement, never an expense.
+model AccountTransfer {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  fromAccountId String
+  fromAccount   Account @relation("TransferFrom", fields: [fromAccountId], references: [id], onDelete: Cascade)
+  toAccountId   String
+  toAccount     Account @relation("TransferTo", fields: [toAccountId], references: [id], onDelete: Cascade)
+
+  date   DateTime
+  amount Decimal  @db.Decimal(10, 2)
+
+  statementId String?
+  statement   CardStatement? @relation(fields: [statementId], references: [id], onDelete: SetNull)
+
+  reference String?
+  note      String?
+  status    String  @default("CONFIRMED")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, reference])
+  @@index([userId, toAccountId])
+  @@index([userId, fromAccountId])
 }
