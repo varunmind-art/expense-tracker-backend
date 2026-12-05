@@ -22,7 +22,10 @@ const {
   buildResetConsumeArgs,
 } = require('./lib/auth-tokens');
 const {
+  APP_UTC_OFFSET_MINUTES,
   isSupportedFrequency,
+  toCivil,
+  fromCivil,
   computeNextExecution,
   listDuePeriods,
   periodKey,
@@ -77,12 +80,37 @@ const {
   num,
 } = require('./lib/loans');
 
+const {
+  signGmailOAuthState,
+  verifyGmailOAuthState,
+  createGmailOAuthClient,
+  escapeHtml,
+  securityHeaders,
+  buildCorsOptions,
+  createRateLimiter,
+  normaliseEmail,
+  isValidEmail,
+  parsePositiveAmount,
+  parseOptionalDate,
+  validateEntryType,
+  validateBudgetPeriod,
+  parseBoundedInt,
+} = require('./lib/security');
+
 const prisma = new PrismaClient();
 const app = express();
 const PORT = process.env.PORT || 5001;
 
-app.use(cors());
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(securityHeaders);
+app.use(cors(buildCorsOptions(process.env)));
 app.use(express.json({ limit: '10mb' }));
+
+const authRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 25,
+});
 
 const transporter = nodemailer.createTransport({
   service: 'gmail',
@@ -426,7 +454,7 @@ const findOwnedCategory = (args) =>
 // 1. AUTH
 // ==========================================
 
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authRateLimiter, async (req, res) => {
   try {
     const {
       email,
@@ -440,10 +468,28 @@ app.post('/api/auth/register', async (req, res) => {
       });
     }
 
+    if (!isValidEmail(email)) {
+      return res.status(400).json({
+        error: 'Please enter a valid email address.',
+      });
+    }
+
+    const passwordError = validateNewPassword(password);
+    if (passwordError) {
+      return res.status(400).json({
+        error: passwordError,
+      });
+    }
+
+    const cleanEmail = normaliseEmail(email);
+
     const existing =
-      await prisma.user.findUnique({
+      await prisma.user.findFirst({
         where: {
-          email,
+          email: {
+            equals: cleanEmail,
+            mode: 'insensitive',
+          },
         },
       });
 
@@ -460,9 +506,9 @@ app.post('/api/auth/register', async (req, res) => {
 
     const user = await prisma.user.create({
       data: {
-        email,
+        email: cleanEmail,
         password: hashedPassword,
-        name,
+        name: typeof name === 'string' ? name.trim() || null : null,
       },
     });
 
@@ -477,7 +523,7 @@ app.post('/api/auth/register', async (req, res) => {
       token,
       user: {
         id: user.id,
-        email,
+        email: user.email,
         name: user.name,
       },
     });
@@ -490,7 +536,7 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authRateLimiter, async (req, res) => {
   try {
     const {
       email,
@@ -503,10 +549,14 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
+    const cleanEmail = normaliseEmail(email);
     const user =
-      await prisma.user.findUnique({
+      await prisma.user.findFirst({
         where: {
-          email,
+          email: {
+            equals: cleanEmail,
+            mode: 'insensitive',
+          },
         },
       });
 
@@ -536,7 +586,7 @@ app.post('/api/auth/login', async (req, res) => {
       token,
       user: {
         id: user.id,
-        email,
+        email: user.email,
         name: user.name,
       },
     });
@@ -551,18 +601,24 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.post(
   '/api/auth/forgot-password',
+  authRateLimiter,
   async (req, res) => {
     try {
       const {
         email,
       } = req.body;
 
-      const user =
-        await prisma.user.findUnique({
-          where: {
-            email,
-          },
-        });
+      const cleanEmail = normaliseEmail(email);
+      const user = cleanEmail
+        ? await prisma.user.findFirst({
+            where: {
+              email: {
+                equals: cleanEmail,
+                mode: 'insensitive',
+              },
+            },
+          })
+        : null;
 
       // P0 (A-2): every outcome maps to one identical public response, so the
       // response cannot reveal whether the address is registered. The decision
@@ -592,14 +648,16 @@ app.post(
         `${process.env.FRONTEND_URL}` +
         `/reset-password?token=${resetToken}`;
 
+      const safeName = escapeHtml(user.name || 'there');
+
       await transporter.sendMail({
         from:
           `"Expense Tracker" <` +
           `${process.env.EMAIL_USER}>`,
-        to: email,
+        to: user.email,
         subject: 'Reset Your Password',
         html:
-          `<p>Hi ${user.name || 'there'},</p>` +
+          `<p>Hi ${safeName},</p>` +
           `<p>Click <a href="${resetLink}">here</a> ` +
           `to reset your password. ` +
           `This link expires in 15 minutes.</p>`,
@@ -626,6 +684,7 @@ app.post(
 
 app.post(
   '/api/auth/reset-password',
+  authRateLimiter,
   async (req, res) => {
     try {
       const {
@@ -757,18 +816,43 @@ app.get(
         userId: req.user.id,
       };
 
-      if (startDate) {
-        where.date = {
-          ...where.date,
-          gte: new Date(startDate),
-        };
-      }
+      const isCalendarDate = (v) =>
+        typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.trim());
 
-      if (endDate) {
-        where.date = {
-          ...where.date,
-          lte: new Date(endDate),
-        };
+      if (startDate || endDate) {
+        if (
+          (!startDate || isCalendarDate(startDate)) &&
+          (!endDate || isCalendarDate(endDate))
+        ) {
+          const parsedRange = rangeFromQueryParams({
+            startDate: startDate || undefined,
+            endDate: endDate || undefined,
+          });
+          if (!parsedRange.ok) {
+            return res.status(400).json({ error: parsedRange.error });
+          }
+          if (parsedRange.range) {
+            const dateFilter = {};
+            if (parsedRange.range.start) dateFilter.gte = parsedRange.range.start;
+            if (parsedRange.range.end) dateFilter.lt = parsedRange.range.end;
+            where.date = dateFilter;
+          }
+        } else {
+          const startParsed = parseOptionalDate(startDate, 'startDate');
+          if (!startParsed.ok) {
+            return res.status(400).json({ error: startParsed.error });
+          }
+          const endParsed = parseOptionalDate(endDate, 'endDate');
+          if (!endParsed.ok) {
+            return res.status(400).json({ error: endParsed.error });
+          }
+          const dateFilter = {};
+          if (startParsed.value) dateFilter.gte = startParsed.value;
+          if (endParsed.value) dateFilter.lte = endParsed.value;
+          if (Object.keys(dateFilter).length > 0) {
+            where.date = dateFilter;
+          }
+        }
       }
 
       if (categoryId) {
@@ -928,22 +1012,38 @@ app.post(
         }
       }
 
+      const parsedAmount = parsePositiveAmount(amount);
+      if (!parsedAmount.ok) {
+        return res.status(400).json({
+          error: parsedAmount.error,
+        });
+      }
+
+      const parsedDate = parseOptionalDate(date, 'date');
+      if (!parsedDate.ok) {
+        return res.status(400).json({
+          error: parsedDate.error,
+        });
+      }
+
+      const parsedType = validateEntryType(type);
+      if (!parsedType.ok) {
+        return res.status(400).json({
+          error: parsedType.error,
+        });
+      }
+
       const expense =
         await prisma.expense.create({
           data: {
-            amount: parseFloat(amount),
-            date: date
-              ? new Date(date)
-              : new Date(),
+            amount: parsedAmount.value,
+            date: parsedDate.value || new Date(),
             note,
             merchant: normMerchant,
             receiptUrl,
             isRecurring:
               isRecurring || false,
-            type:
-              type === 'SAVINGS'
-                ? 'SAVINGS'
-                : 'EXPENSE',
+            type: parsedType.value,
             userId: req.user.id,
             categoryId,
             accountId:
@@ -1051,6 +1151,22 @@ app.put(
           )
         : rawMerchant;
 
+      const parsedAmount =
+        amount !== undefined ? parsePositiveAmount(amount) : { ok: true, value: undefined };
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
+
+      const parsedDate = parseOptionalDate(date, 'date');
+      if (!parsedDate.ok) {
+        return res.status(400).json({ error: parsedDate.error });
+      }
+
+      const parsedType = validateEntryType(type, { allowUndefined: true });
+      if (!parsedType.ok) {
+        return res.status(400).json({ error: parsedType.error });
+      }
+
       const expense =
         await prisma.expense.update({
           where: {
@@ -1058,16 +1174,20 @@ app.put(
             userId: req.user.id,
           },
           data: {
-            amount: parseFloat(amount),
-            date: new Date(date),
-            note,
+            ...(parsedAmount.value !== undefined && {
+              amount: parsedAmount.value,
+            }),
+            ...(parsedDate.value !== undefined && {
+              date: parsedDate.value,
+            }),
+            ...(note !== undefined && { note }),
             ...(merchant !== undefined && {
               merchant: normMerchant,
             }),
-            categoryId,
-            receiptUrl,
-            ...(type && {
-              type,
+            ...(categoryId !== undefined && { categoryId }),
+            ...(receiptUrl !== undefined && { receiptUrl }),
+            ...(parsedType.value !== undefined && {
+              type: parsedType.value,
             }),
             ...(accountId !== undefined && {
               accountId:
@@ -1736,12 +1856,15 @@ app.get(
       expenses.forEach((expense) => {
         const date =
           new Date(expense.date);
+        const appLocal = new Date(
+          date.getTime() + APP_UTC_OFFSET_MINUTES * 60000
+        );
 
         const dayOfWeek =
-          date.getDay();
+          appLocal.getUTCDay();
 
         const dayOfMonth =
-          date.getDate();
+          appLocal.getUTCDate();
 
         const week = Math.min(
           4,
@@ -1770,7 +1893,7 @@ app.get(
         ] += 1;
 
         byHour[
-          date.getHours()
+          appLocal.getUTCHours()
         ] += 1;
 
         totalVisits += 1;
@@ -2149,7 +2272,6 @@ app.post(
       res.status(500).json({
         error:
           'Failed to import merchants.',
-        details: error.message,
       });
     }
   }
@@ -2756,13 +2878,17 @@ app.post(
         accountId,
       } = req.body;
 
-      if (
-        !amount ||
-        parseFloat(amount) <= 0
-      ) {
+      const parsedAmount = parsePositiveAmount(amount);
+      if (!parsedAmount.ok) {
         return res.status(400).json({
-          error:
-            'A positive amount is required.',
+          error: parsedAmount.error,
+        });
+      }
+
+      const parsedDate = parseOptionalDate(date, 'date');
+      if (!parsedDate.ok) {
+        return res.status(400).json({
+          error: parsedDate.error,
         });
       }
 
@@ -2784,12 +2910,9 @@ app.post(
       const income =
         await prisma.income.create({
           data: {
-            amount:
-              parseFloat(amount),
+            amount: parsedAmount.value,
 
-            date: date
-              ? new Date(date)
-              : new Date(),
+            date: parsedDate.value || new Date(),
 
             note,
 
@@ -3423,20 +3546,29 @@ app.post(
           });
       }
 
+      const parsedAmount = parsePositiveAmount(amount);
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
+
+      const parsedPeriod = validateBudgetPeriod(period);
+      if (!parsedPeriod.ok) {
+        return res.status(400).json({ error: parsedPeriod.error });
+      }
+
+      const parsedStartDate = parseOptionalDate(startDate, 'startDate');
+      if (!parsedStartDate.ok) {
+        return res.status(400).json({ error: parsedStartDate.error });
+      }
+
       const budget =
         await prisma.budget.create({
           data: {
-            amount:
-              parseFloat(amount),
+            amount: parsedAmount.value,
 
-            period,
+            period: parsedPeriod.value,
 
-            startDate:
-              startDate
-                ? new Date(
-                    startDate
-                  )
-                : new Date(),
+            startDate: parsedStartDate.value || new Date(),
 
             userId:
               req.user.id,
@@ -3515,28 +3647,42 @@ app.put(
         });
       }
 
+      const parsedAmount =
+        amount !== undefined ? parsePositiveAmount(amount) : { ok: true, value: undefined };
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
+
+      const parsedPeriod = validateBudgetPeriod(period, { allowUndefined: true });
+      if (!parsedPeriod.ok) {
+        return res.status(400).json({ error: parsedPeriod.error });
+      }
+
+      const parsedStartDate = parseOptionalDate(startDate, 'startDate');
+      if (!parsedStartDate.ok) {
+        return res.status(400).json({ error: parsedStartDate.error });
+      }
+
       const updated =
         await prisma.budget.update({
           where: {
             id: req.params.id,
           },
           data: {
-            amount:
-              parseFloat(amount),
+            ...(parsedAmount.value !== undefined && {
+              amount: parsedAmount.value,
+            }),
 
-            ...(period && {
-              period,
+            ...(parsedPeriod.value !== undefined && {
+              period: parsedPeriod.value,
             }),
 
             ...(categoryId && {
               categoryId,
             }),
 
-            ...(startDate && {
-              startDate:
-                new Date(
-                  startDate
-                ),
+            ...(parsedStartDate.value !== undefined && {
+              startDate: parsedStartDate.value,
             }),
           },
 
@@ -3667,7 +3813,10 @@ app.post(
 
       if (
         !description ||
-        !amount ||
+        !String(description).trim() ||
+        amount === undefined ||
+        amount === null ||
+        amount === '' ||
         !frequency ||
         !categoryId
       ) {
@@ -3677,6 +3826,11 @@ app.post(
         });
       }
 
+      const parsedAmount = parsePositiveAmount(amount);
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
+
       // P0-4: one shared allowlist, used identically on create and update.
       if (!isSupportedFrequency(frequency)) {
         return res.status(400).json({
@@ -3684,40 +3838,36 @@ app.post(
         });
       }
 
+      const parsedDayOfMonth = parseBoundedInt(dayOfMonth, 1, 31, 'dayOfMonth');
+      if (!parsedDayOfMonth.ok) {
+        return res.status(400).json({ error: parsedDayOfMonth.error });
+      }
+
+      const parsedDayOfWeek = parseBoundedInt(dayOfWeek, 0, 6, 'dayOfWeek');
+      if (!parsedDayOfWeek.ok) {
+        return res.status(400).json({ error: parsedDayOfWeek.error });
+      }
+
       const nextExecution =
         computeNextExecution(
           frequency,
-          dayOfMonth,
-          dayOfWeek
+          parsedDayOfMonth.value,
+          parsedDayOfWeek.value
         );
 
       const rule =
         await prisma.recurringRule.create({
           data: {
             description:
-              description.trim(),
+              String(description).trim(),
 
-            amount:
-              parseFloat(amount),
+            amount: parsedAmount.value,
 
             frequency,
 
-            dayOfMonth:
-              dayOfMonth
-                ? parseInt(
-                    dayOfMonth
-                  )
-                : null,
+            dayOfMonth: parsedDayOfMonth.value,
 
-            dayOfWeek:
-              dayOfWeek !==
-                undefined &&
-              dayOfWeek !== null &&
-              dayOfWeek !== ''
-                ? parseInt(
-                    dayOfWeek
-                  )
-                : null,
+            dayOfWeek: parsedDayOfWeek.value,
 
             nextExecution,
             isActive: true,
@@ -3810,24 +3960,30 @@ app.put(
         });
       }
 
-      const newDayOfMonth =
-        dayOfMonth !== undefined
-          ? dayOfMonth
-            ? parseInt(
-                dayOfMonth
-              )
-            : null
-          : existing.dayOfMonth;
+      const parsedAmount =
+        amount !== undefined ? parsePositiveAmount(amount) : { ok: true, value: undefined };
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
 
-      const newDayOfWeek =
+      const parsedDayOfMonth =
+        dayOfMonth !== undefined
+          ? parseBoundedInt(dayOfMonth, 1, 31, 'dayOfMonth')
+          : { ok: true, value: existing.dayOfMonth };
+      if (!parsedDayOfMonth.ok) {
+        return res.status(400).json({ error: parsedDayOfMonth.error });
+      }
+
+      const parsedDayOfWeek =
         dayOfWeek !== undefined
-          ? dayOfWeek !== null &&
-            dayOfWeek !== ''
-            ? parseInt(
-                dayOfWeek
-              )
-            : null
-          : existing.dayOfWeek;
+          ? parseBoundedInt(dayOfWeek, 0, 6, 'dayOfWeek')
+          : { ok: true, value: existing.dayOfWeek };
+      if (!parsedDayOfWeek.ok) {
+        return res.status(400).json({ error: parsedDayOfWeek.error });
+      }
+
+      const newDayOfMonth = parsedDayOfMonth.value;
+      const newDayOfWeek = parsedDayOfWeek.value;
 
       const shouldRecompute =
         frequency !== undefined ||
@@ -3843,14 +3999,11 @@ app.put(
           data: {
             ...(description && {
               description:
-                description.trim(),
+                String(description).trim(),
             }),
 
-            ...(amount && {
-              amount:
-                parseFloat(
-                  amount
-                ),
+            ...(parsedAmount.value !== undefined && {
+              amount: parsedAmount.value,
             }),
 
             ...(frequency && {
@@ -4228,12 +4381,8 @@ if (!SCHEDULERS_DISABLED) {
 // 12. GMAIL
 // ==========================================
 
-const oauth2Client =
-  new google.auth.OAuth2(
-    process.env.GOOGLE_CLIENT_ID,
-    process.env.GOOGLE_CLIENT_SECRET,
-    process.env.GOOGLE_REDIRECT_URI
-  );
+// Per-request OAuth2 client factory lives in src/lib/security.js so concurrent
+// Gmail requests never share or overwrite credentials on a singleton client.
 
 const parseYesBankEmail = (
   subject,
@@ -4327,13 +4476,14 @@ const processGmailReceipts =
       );
     }
 
-    oauth2Client.setCredentials({
+    const userOAuthClient = createGmailOAuthClient(google);
+    userOAuthClient.setCredentials({
       refresh_token:
         user.gmailRefreshToken,
     });
 
     try {
-      await oauth2Client.refreshAccessToken();
+      await userOAuthClient.refreshAccessToken();
     } catch (error) {
       return console.error(
         '❌ Failed to refresh access token:',
@@ -4344,7 +4494,7 @@ const processGmailReceipts =
     const gmail =
       google.gmail({
         version: 'v1',
-        auth: oauth2Client,
+        auth: userOAuthClient,
       });
 
     const sevenDaysAgo =
@@ -4787,8 +4937,13 @@ app.get(
   '/api/auth/gmail',
   authenticateToken,
   (req, res) => {
+    const client = createGmailOAuthClient(google);
+    const signedState = signGmailOAuthState(
+      req.user.id,
+      process.env.JWT_SECRET
+    );
     const authUrl =
-      oauth2Client.generateAuthUrl({
+      client.generateAuthUrl({
         access_type: 'offline',
 
         scope: [
@@ -4797,8 +4952,7 @@ app.get(
 
         prompt: 'consent',
 
-        state:
-          req.user.id,
+        state: signedState,
 
         redirect_uri:
           process.env
@@ -4823,21 +4977,40 @@ app.get(
       return res
         .status(400)
         .send(
-          'Missing code or user ID'
+          'Missing code or state'
         );
     }
 
+    const verified = verifyGmailOAuthState(
+      String(state),
+      process.env.JWT_SECRET
+    );
+    if (!verified.ok) {
+      return res
+        .status(400)
+        .send('Invalid or expired OAuth state.');
+    }
+
     try {
+      const client = createGmailOAuthClient(google);
       const {
         tokens,
       } =
-        await oauth2Client.getToken(
-          code
+        await client.getToken(
+          String(code)
         );
+
+      if (!tokens.refresh_token) {
+        return res
+          .status(400)
+          .send(
+            'Google did not return a refresh token. Please remove existing app access in Google Account settings and reconnect.'
+          );
+      }
 
       await prisma.user.update({
         where: {
-          id: state,
+          id: verified.userId,
         },
         data: {
           gmailRefreshToken:
@@ -4857,6 +5030,44 @@ app.get(
       res.status(500).send(
         'Failed to connect Gmail.'
       );
+    }
+  }
+);
+
+app.post(
+  '/api/auth/gmail/disconnect',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const user = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { gmailRefreshToken: true },
+      });
+
+      if (user?.gmailRefreshToken) {
+        try {
+          const client = createGmailOAuthClient(google);
+          await client.revokeToken(user.gmailRefreshToken);
+        } catch (revokeErr) {
+          // Best-effort remote revoke; always clear local token below.
+          console.warn('Gmail token revoke warning:', revokeErr.message);
+        }
+      }
+
+      await prisma.user.update({
+        where: { id: req.user.id },
+        data: { gmailRefreshToken: null },
+      });
+
+      res.json({
+        connected: false,
+        message: 'Gmail disconnected successfully.',
+      });
+    } catch (error) {
+      console.error('Gmail disconnect error:', error);
+      res.status(500).json({
+        error: 'Failed to disconnect Gmail.',
+      });
     }
   }
 );
@@ -4981,6 +5192,17 @@ app.put(
           });
       }
 
+    const parsedAmount =
+      amount !== undefined ? parsePositiveAmount(amount) : { ok: true, value: undefined };
+    if (!parsedAmount.ok) {
+      return res.status(400).json({ error: parsedAmount.error });
+    }
+
+    const parsedDate = parseOptionalDate(date, 'date');
+    if (!parsedDate.ok) {
+      return res.status(400).json({ error: parsedDate.error });
+    }
+
     try {
       const pending =
         await prisma.pendingImport.update({
@@ -4990,18 +5212,21 @@ app.put(
           },
 
           data: {
-            amount:
-              parseFloat(amount),
+            ...(parsedAmount.value !== undefined && {
+              amount: parsedAmount.value,
+            }),
 
-            merchant,
+            ...(merchant !== undefined && { merchant }),
 
-            date:
-              new Date(date),
+            ...(parsedDate.value !== undefined && {
+              date: parsedDate.value,
+            }),
 
-            note,
+            ...(note !== undefined && { note }),
 
-            categoryId:
-              categoryId || null,
+            ...(categoryId !== undefined && {
+              categoryId: categoryId || null,
+            }),
           },
 
           include: {
@@ -7197,23 +7422,30 @@ app.get(
 const psrcPaise = (value) => Math.round(Number(value || 0) * 100);
 const psrcFrom = (paise) => Number((paise / 100).toFixed(2));
 
-/** The billing cycle containing `reference`, given a cycle day (1-28). */
+/** The billing cycle containing `reference`, given a cycle day (1-28) in IST. */
 const psrcCycleBounds = (cycleDay, reference) => {
   const day = Number.isInteger(cycleDay) && cycleDay >= 1 && cycleDay <= 28 ? cycleDay : 1;
-  const d = new Date(reference);
-  const year = d.getUTCFullYear();
-  const month = d.getUTCMonth();
+  const civil = toCivil(new Date(reference));
 
-  let start = new Date(Date.UTC(year, month, day));
-  if (d.getUTCDate() < day) start = new Date(Date.UTC(year, month - 1, day));
-  const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, day));
-  const previousStart = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() - 1, day));
+  let startYear = civil.year;
+  let startMonth = civil.monthIndex;
+  if (civil.day < day) {
+    startMonth -= 1;
+    if (startMonth < 0) {
+      startMonth = 11;
+      startYear -= 1;
+    }
+  }
+
+  const start = fromCivil(startYear, startMonth, day);
+  const end = fromCivil(startYear, startMonth + 1, day);
+  const previousStart = fromCivil(startYear, startMonth - 1, day);
   return { start, end, previousStart };
 };
 
 const psrcMonthKey = (date) => {
-  const d = new Date(date);
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  const civil = toCivil(new Date(date));
+  return `${civil.year}-${String(civil.monthIndex + 1).padStart(2, '0')}`;
 };
 
 app.patch(
