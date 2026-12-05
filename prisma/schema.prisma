@@ -77,6 +77,8 @@ model Expense {
   updatedAt DateTime @updatedAt
 
   @@unique([userId, source, externalRef])
+  @@index([userId, date])
+  @@index([userId, accountId])
 }
 
 model Budget {
@@ -105,6 +107,8 @@ model RecurringRule {
   user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   categoryId    String
   category      Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@index([isActive, nextExecution])
 }
 
 model PendingImport {
@@ -122,6 +126,8 @@ model PendingImport {
   status     String    @default("pending")
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
+
+  @@index([userId, status])
 }
 
 model Income {
@@ -136,6 +142,8 @@ model Income {
   account   Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([userId, date])
 }
 
 model Merchant {
