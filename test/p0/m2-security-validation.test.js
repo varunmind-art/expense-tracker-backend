@@ -22,8 +22,8 @@ const path = require('node:path');
 
 const sec = require('../../src/lib/security');
 
-const SERVER_PATH = path.join(__dirname, '..', '..', 'src', 'server.js');
-const serverSource = fs.readFileSync(SERVER_PATH, 'utf8');
+const { readBackendAppSource } = require('../support/read-source');
+const serverSource = readBackendAppSource();
 
 test('Gmail OAuth state signs and verifies userId and rejects raw/tampered/expired values', () => {
   const secret = 'test-jwt-secret-value';

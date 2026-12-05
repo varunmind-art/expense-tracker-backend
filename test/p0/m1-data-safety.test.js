@@ -18,8 +18,8 @@ const { execFileSync } = require('node:child_process');
 
 const { startOfAppDay, computeNextExecution, periodKey } = require('../../src/lib/schedule');
 
-const SERVER_PATH = path.join(__dirname, '..', '..', 'src', 'server.js');
-const serverSource = fs.readFileSync(SERVER_PATH, 'utf8');
+const { readBackendAppSource } = require('../support/read-source');
+const serverSource = readBackendAppSource();
 
 test('startOfAppDay yields IST midnight for 18:30 UTC (00:00 IST) across host timezones', () => {
   // 2026-04-01T18:30:00.000Z is 2026-04-02 00:00:00 IST (when Render cron fires).

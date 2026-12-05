@@ -1,0 +1,317 @@
+'use strict';
+
+/**
+ * Shared Prisma-backed domain helpers and payment-mode normalization.
+ */
+const createDomainHelpers = (prisma) => {
+// ==========================================
+// HELPERS
+// ==========================================
+
+const DEFAULT_CATEGORIES = [
+  {
+    name: 'Food & Dining',
+    icon: '🍔',
+    color: '#FF6B6B',
+    type: 'EXPENSE',
+  },
+  {
+    name: 'Transport',
+    icon: '🚗',
+    color: '#4ECDC4',
+    type: 'EXPENSE',
+  },
+  {
+    name: 'Shopping',
+    icon: '🛍️',
+    color: '#45B7D1',
+    type: 'EXPENSE',
+  },
+  {
+    name: 'Bills & Utilities',
+    icon: '📄',
+    color: '#96CEB4',
+    type: 'EXPENSE',
+  },
+  {
+    name: 'Entertainment',
+    icon: '🎬',
+    color: '#FFEEAD',
+    type: 'EXPENSE',
+  },
+  {
+    name: 'Healthcare',
+    icon: '🏥',
+    color: '#D4A5A5',
+    type: 'EXPENSE',
+  },
+  {
+    name: 'Education',
+    icon: '📚',
+    color: '#9B59B6',
+    type: 'EXPENSE',
+  },
+  {
+    name: 'Rent',
+    icon: '🏠',
+    color: '#E67E22',
+    type: 'EXPENSE',
+  },
+  {
+    name: 'Salary',
+    icon: '💰',
+    color: '#2ECC71',
+    type: 'EXPENSE',
+  },
+  {
+    name: 'Other',
+    icon: '📌',
+    color: '#95A5A6',
+    type: 'EXPENSE',
+  },
+  {
+    name: 'Mutual Funds',
+    icon: '📈',
+    color: '#2ECC71',
+    type: 'SAVINGS',
+  },
+  {
+    name: 'Emergency Fund',
+    icon: '🛟',
+    color: '#E74C3C',
+    type: 'SAVINGS',
+  },
+  {
+    name: 'Stocks',
+    icon: '📊',
+    color: '#3498DB',
+    type: 'SAVINGS',
+  },
+];
+
+const seedCategories = async (userId) => {
+  const data = DEFAULT_CATEGORIES.map((cat) => ({
+    ...cat,
+    isDefault: true,
+    userId,
+  }));
+
+  await prisma.category.createMany({ data });
+};
+
+const getUserDefaultCategory = async (userId, client) => {
+  const db = client || prisma;
+  let category = await db.category.findFirst({
+    where: {
+      userId,
+      name: 'Other',
+    },
+  });
+
+  if (!category) {
+    category = await db.category.findFirst({
+      where: {
+        userId,
+      },
+    });
+  }
+
+  if (!category) {
+    throw new Error('No category found for user.');
+  }
+
+  return category;
+};
+
+const normaliseMerchant = (merchant) => {
+  if (merchant === null || merchant === undefined) {
+    return null;
+  }
+
+  const trimmed = String(merchant).trim();
+
+  if (!trimmed) {
+    return null;
+  }
+
+  return trimmed.slice(0, 100);
+};
+
+const resolveMerchantAlias = async (
+  userId,
+  inputName
+,
+  client
+) => {
+  const db = client || prisma;
+  const name = normaliseMerchant(inputName);
+
+  if (!name) {
+    return null;
+  }
+
+  const match = await db.merchant.findFirst({
+    where: {
+      userId,
+      OR: [
+        {
+          name,
+        },
+        {
+          aliases: {
+            has: name,
+          },
+        },
+      ],
+    },
+  });
+
+  return match ? match.name : name;
+};
+
+const upsertManagedMerchant = async (
+  userId,
+  merchantName
+,
+  client
+) => {
+  const db = client || prisma;
+  const name = normaliseMerchant(merchantName);
+
+  if (!name) {
+    return;
+  }
+
+  const resolved = await resolveMerchantAlias(
+    userId,
+    name,
+    db
+  );
+
+  if (resolved !== name) {
+    return;
+  }
+
+  try {
+    await db.merchant.upsert({
+      where: {
+        userId_name: {
+          userId,
+          name,
+        },
+      },
+      update: {},
+      create: {
+        userId,
+        name,
+        isActive: true,
+      },
+    });
+  } catch (err) {
+    console.error(
+      'upsertManagedMerchant error:',
+      err.message
+    );
+  }
+};
+
+// ==========================================
+// ACCOUNT HELPERS
+// ==========================================
+
+const VALID_ACCOUNT_TYPES = [
+  'BANK',
+  'CREDIT_CARD',
+  'CASH',
+  'WALLET',
+  'UPI',
+  'OTHER',
+];
+
+const getOwnedAccount = async (
+  userId,
+  accountId
+) => {
+  if (!accountId) {
+    return null;
+  }
+
+  return prisma.account.findFirst({
+    where: {
+      id: accountId,
+      userId,
+    },
+  });
+};
+
+/**
+ * P0-8: the Prisma-backed lookup behind authorizeCategory. It MUST filter by
+ * userId; the helper is what enforces the decision, this is only the query.
+ */
+const findOwnedCategory = (args) =>
+  prisma.category.findFirst({
+    where: {
+      id: args.id,
+      userId: args.userId,
+    },
+    select: {
+      id: true,
+      userId: true,
+      type: true,
+    },
+  });
+
+
+// Payment modes accepted from the web form and the Android app. The column is
+// Expense.paymentChannel; "payment mode" is the same concept and reuses it
+// rather than adding a duplicate field.
+const PAYMENT_MODES = ['UPI', 'CARD', 'DEBIT_CARD', 'BANK_TRANSFER', 'CASH', 'WALLET', 'OTHER'];
+
+const PAYMENT_MODE_ALIASES = {
+  'CREDIT CARD': 'CARD',
+  'CREDIT CARD (DIRECT)': 'CARD',
+  'CREDIT_CARD': 'CARD',
+  'CARD': 'CARD',
+  'DEBIT CARD': 'DEBIT_CARD',
+  'DEBIT_CARD': 'DEBIT_CARD',
+  'BANK TRANSFER': 'BANK_TRANSFER',
+  'BANK_TRANSFER': 'BANK_TRANSFER',
+  'NETBANKING': 'BANK_TRANSFER',
+  'CASH': 'CASH',
+  'WALLET': 'WALLET',
+  'UPI': 'UPI',
+  'OTHER': 'OTHER',
+};
+
+/**
+ * @returns {{ok: boolean, value?: string|null, error?: string}}
+ */
+const normalisePaymentMode = (value) => {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false, error: 'Payment mode must be a string.' };
+  const trimmed = value.trim();
+  if (trimmed === '') return { ok: true, value: null };
+  const key = trimmed.toUpperCase();
+  const mapped = PAYMENT_MODE_ALIASES[key] || (PAYMENT_MODES.includes(key) ? key : null);
+  if (!mapped) return { ok: false, error: 'Invalid payment mode.' };
+  return { ok: true, value: mapped };
+};
+
+
+  return {
+    DEFAULT_CATEGORIES,
+    seedCategories,
+    getUserDefaultCategory,
+    normaliseMerchant,
+    resolveMerchantAlias,
+    upsertManagedMerchant,
+    VALID_ACCOUNT_TYPES,
+    getOwnedAccount,
+    findOwnedCategory,
+    PAYMENT_MODES,
+    PAYMENT_MODE_ALIASES,
+    normalisePaymentMode,
+  };
+};
+
+module.exports = { createDomainHelpers };

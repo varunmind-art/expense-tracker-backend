@@ -26,7 +26,8 @@ const {
   appLocalDateString,
 } = require('../../src/lib/dateRange');
 
-const SERVER = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'server.js'), 'utf8');
+const { readBackendAppSource } = require('../support/read-source');
+const SERVER = readBackendAppSource();
 
 /** The endpoint region, for wiring assertions. */
 const statsRegion = () => {

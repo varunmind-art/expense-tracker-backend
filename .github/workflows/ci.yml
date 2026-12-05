@@ -2,7 +2,7 @@ name: Backend CI
 
 on:
   push:
-    branches: [main, p0-hardening]
+    branches: [main, p0-hardening, 'm5-*']
   pull_request:
     branches: [main]
 
@@ -25,8 +25,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Syntax check
-        run: node --check src/server.js
+      - name: Syntax check all backend modules
+        run: |
+          for f in src/server.js src/middleware/*.js src/routes/*.js src/lib/*.js; do
+            node --check "$f"
+          done
 
       - name: Generate and verify Prisma Client
         run: npm run build
@@ -36,7 +39,7 @@ jobs:
           TZ: Asia/Kolkata
         run: npm test
 
-      - name: Verify timezone-invariant scheduling & security under TZ=UTC
+      - name: Verify timezone-invariant scheduling, security & modularization under TZ=UTC
         env:
           TZ: UTC
-        run: node --test test/p0/schedule-timezone.test.js test/p0/m1-data-safety.test.js test/p0/m2-security-validation.test.js test/p0/m4-crud-and-perf.test.js
+        run: node --test test/p0/schedule-timezone.test.js test/p0/m1-data-safety.test.js test/p0/m2-security-validation.test.js test/p0/m4-crud-and-perf.test.js test/p0/m5-modularization.test.js

@@ -263,7 +263,8 @@ test('a user cannot edit another user transaction at all', async () => {
 // Structural guarantees: every path is guarded, and the query is scoped
 // ─────────────────────────────────────────────────────────────────────────────
 
-const SERVER = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'server.js'), 'utf8');
+const { readBackendAppSource } = require('../support/read-source');
+const SERVER = readBackendAppSource();
 
 const handlerRegion = (routeOpen, nextRouteOpen) => {
   const start = SERVER.indexOf(routeOpen);

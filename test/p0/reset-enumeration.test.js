@@ -106,7 +106,7 @@ test('a malformed plan input still yields the generic response, never an error',
 });
 
 test('the handler uses the tested planner and no longer contains a 404 for unknown email', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'server.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'routes', 'auth.js'), 'utf8');
   const start = source.indexOf("'/api/auth/forgot-password'");
   const region = source.slice(start, source.indexOf("'/api/auth/reset-password'", start));
 
