@@ -27,9 +27,10 @@ test.after(async () => {
   await prisma.$disconnect();
 });
 
-const SOURCE = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'server.js'), 'utf8');
+const { readSourceFile } = require('../support/read-source');
+const SOURCE = readSourceFile('routes', 'recurring.js');
 const schedulerBody = () =>
-  SOURCE.slice(SOURCE.indexOf('const processRecurringExpenses ='), SOURCE.indexOf('cron.schedule('));
+  SOURCE.slice(SOURCE.indexOf('const processRecurringExpenses ='));
 
 test('schedulers stay disabled while the app is imported for testing', () => {
   assert.equal(process.env.DISABLE_SCHEDULERS, 'true', 'the preflight must disable schedulers');

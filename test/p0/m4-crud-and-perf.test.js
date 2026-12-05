@@ -9,8 +9,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
+const { readBackendAppSource } = require('../support/read-source');
 const BACKEND_ROOT = path.join(__dirname, '..', '..');
-const serverSource = fs.readFileSync(path.join(BACKEND_ROOT, 'src', 'server.js'), 'utf8');
+const serverSource = readBackendAppSource();
 const schemaSource = fs.readFileSync(path.join(BACKEND_ROOT, 'prisma', 'schema.prisma'), 'utf8');
 
 test('wiring: auth change-password and logout-all increment tokenVersion', () => {

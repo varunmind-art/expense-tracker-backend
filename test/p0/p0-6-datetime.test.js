@@ -230,10 +230,8 @@ test('the export no longer replaces commas with semicolons', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 test('the CSV endpoint uses the safe builder and the old comma rewrite is gone', () => {
-  const source = require('node:fs').readFileSync(
-    require('node:path').join(__dirname, '..', '..', 'src', 'server.js'),
-    'utf8'
-  );
+  const { readBackendAppSource } = require('../support/read-source');
+  const source = readBackendAppSource();
   assert.match(source, /buildExpenseCsv\(/, 'the endpoint must call the safe builder');
   assert.equal(
     /\.replace\(\s*\/,\/g,\s*';'\s*\)/.test(source),

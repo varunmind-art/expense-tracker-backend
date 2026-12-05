@@ -220,7 +220,8 @@ test('daysInMonth is correct including leap years', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 test('src/server.js no longer contains its own scheduling implementation', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'server.js'), 'utf8');
+  const { readBackendAppSource } = require('../support/read-source');
+  const source = readBackendAppSource();
   // The inline copy used to live in the cron and disagreed with the helper.
   assert.equal(
     /nextExec\.(setDate|setMonth|setFullYear)\(/.test(source),
@@ -228,13 +229,14 @@ test('src/server.js no longer contains its own scheduling implementation', () =>
     'the cron must delegate to src/lib/schedule.js, not reschedule inline'
   );
   assert.equal(/const computeNextExecution =/.test(source), false, 'the local copy must be removed');
-  assert.match(source, /require\('\.\/lib\/schedule'\)/, 'server.js must import the shared module');
+  assert.match(source, /require\('\.\.?\/lib\/schedule'\)/, 'backend must import the shared module');
 });
 
 test('both recurring-rule write paths validate the frequency against the same allowlist', () => {
   // P0-4: POST validated while PUT did not, which is how an unsupported value
   // reached the scheduler. A source-level guard keeps the two in step.
-  const source = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'server.js'), 'utf8');
+  const { readBackendAppSource } = require('../support/read-source');
+  const source = readBackendAppSource();
   const occurrences = (source.match(/isSupportedFrequency\(/g) || []).length;
   assert.ok(occurrences >= 2, `expected the allowlist in both POST and PUT, found ${occurrences}`);
   assert.match(source, /error:\s*'Invalid frequency\.'/, 'the rejection message must be consistent');

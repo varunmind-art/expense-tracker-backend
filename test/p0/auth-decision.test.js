@@ -165,10 +165,9 @@ test('a reset does not affect a different user', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 test('the middleware reports an unavailable database as 500, never 401', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'server.js'), 'utf8');
-  const middleware = source.slice(
-    source.indexOf('const authenticateToken'),
-    source.indexOf('// HELPERS')
+  const middleware = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'src', 'middleware', 'authenticate.js'),
+    'utf8'
   );
   assert.match(middleware, /Authentication temporarily unavailable\./, 'must surface unavailability');
   assert.match(middleware, /status\(500\)/, 'must not answer 401 on a lookup failure');
@@ -179,7 +178,10 @@ test('the middleware reports an unavailable database as 500, never 401', () => {
 });
 
 test('the middleware delegates the decision instead of inlining the checks', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'server.js'), 'utf8');
+  const source = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'src', 'middleware', 'authenticate.js'),
+    'utf8'
+  );
   assert.match(source, /decideSession\(/, 'the tested decision function must be used');
   assert.match(source, /decision !== SESSION_DECISION\.OK/);
 });
