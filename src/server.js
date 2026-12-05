@@ -26,6 +26,7 @@ const {
   computeNextExecution,
   listDuePeriods,
   periodKey,
+  startOfAppDay,
 } = require('./lib/schedule');
 const {
   monthRange,
@@ -259,8 +260,9 @@ const seedCategories = async (userId) => {
   await prisma.category.createMany({ data });
 };
 
-const getUserDefaultCategory = async (userId) => {
-  let category = await prisma.category.findFirst({
+const getUserDefaultCategory = async (userId, client) => {
+  const db = client || prisma;
+  let category = await db.category.findFirst({
     where: {
       userId,
       name: 'Other',
@@ -268,7 +270,7 @@ const getUserDefaultCategory = async (userId) => {
   });
 
   if (!category) {
-    category = await prisma.category.findFirst({
+    category = await db.category.findFirst({
       where: {
         userId,
       },
@@ -343,7 +345,8 @@ const upsertManagedMerchant = async (
 
   const resolved = await resolveMerchantAlias(
     userId,
-    name
+    name,
+    db
   );
 
   if (resolved !== name) {
@@ -3191,22 +3194,65 @@ app.delete(
   authenticateToken,
   async (req, res) => {
     try {
-      await prisma.category.delete({
-        where: {
-          id: req.params.id,
-          userId: req.user.id,
-          isDefault: false,
-        },
+      const outcome = await prisma.$transaction(async (tx) => {
+        const category = await tx.category.findFirst({
+          where: {
+            id: req.params.id,
+            userId: req.user.id,
+          },
+        });
+
+        if (!category) {
+          return { status: 404, error: 'Category not found.' };
+        }
+
+        if (category.isDefault) {
+          return { status: 400, error: 'Default categories cannot be deleted.' };
+        }
+
+        // P0-1 data-safety guard: never cascade-delete financial history when
+        // a custom category is still referenced by expenses, budgets or rules.
+        const [expenseCount, budgetCount, recurringCount] = await Promise.all([
+          tx.expense.count({ where: { userId: req.user.id, categoryId: category.id } }),
+          tx.budget.count({ where: { userId: req.user.id, categoryId: category.id } }),
+          tx.recurringRule.count({ where: { userId: req.user.id, categoryId: category.id } }),
+        ]);
+
+        const parts = [];
+        if (expenseCount > 0) parts.push(`${expenseCount} expense${expenseCount === 1 ? '' : 's'}`);
+        if (budgetCount > 0) parts.push(`${budgetCount} budget${budgetCount === 1 ? '' : 's'}`);
+        if (recurringCount > 0) {
+          parts.push(`${recurringCount} recurring rule${recurringCount === 1 ? '' : 's'}`);
+        }
+
+        if (parts.length > 0) {
+          return {
+            status: 409,
+            error: `Cannot delete "${category.name}" while it is used by ${parts.join(', ')}. Reassign or remove them first.`,
+            usage: { expenses: expenseCount, budgets: budgetCount, recurringRules: recurringCount },
+          };
+        }
+
+        await tx.category.delete({
+          where: { id: category.id },
+        });
+
+        return { status: 200 };
       });
 
+      if (outcome.status !== 200) {
+        const body = { error: outcome.error };
+        if (outcome.usage) body.usage = outcome.usage;
+        return res.status(outcome.status).json(body);
+      }
+
       res.json({
-        message:
-          'Category deleted.',
+        message: 'Category deleted.',
       });
     } catch (error) {
+      console.error('Delete category error:', error);
       res.status(500).json({
-        error:
-          'Failed to delete category.',
+        error: 'Failed to delete category.',
       });
     }
   }
@@ -3944,14 +3990,7 @@ const processRecurringExpenses =
       '🔄 Running recurring job...'
     );
 
-    const today = options.now ? new Date(options.now) : new Date();
-
-    today.setHours(
-      0,
-      0,
-      0,
-      0
-    );
+    const today = startOfAppDay(options.now ? new Date(options.now) : new Date());
 
     const rules =
       await db.recurringRule.findMany({
@@ -5031,8 +5070,8 @@ app.post(
       }
 
     try {
-      const pending =
-        await prisma.pendingImport.findFirst({
+      const outcome = await prisma.$transaction(async (tx) => {
+        const pending = await tx.pendingImport.findFirst({
           where: {
             id: req.params.id,
             userId: req.user.id,
@@ -5040,82 +5079,65 @@ app.post(
           },
         });
 
-      if (!pending) {
-        return res.status(404).json({
-          error:
-            'Pending import not found.',
+        if (!pending) {
+          return { status: 404, error: 'Pending import not found.' };
+        }
+
+        // Atomic conditional claim: only one concurrent confirmation can
+        // transition a pending import from 'pending' to 'confirmed'.
+        const claimed = await tx.pendingImport.updateMany({
+          where: {
+            id: pending.id,
+            userId: req.user.id,
+            status: 'pending',
+          },
+          data: {
+            status: 'confirmed',
+          },
         });
-      }
 
-      let finalCategoryId =
-        categoryId ||
-        pending.categoryId;
+        if (claimed.count === 0) {
+          return { status: 409, error: 'Pending import was already confirmed.' };
+        }
 
-      if (!finalCategoryId) {
-        const fallback =
-          await getUserDefaultCategory(
-            req.user.id
-          );
+        let finalCategoryId = categoryId || pending.categoryId;
 
-        finalCategoryId =
-          fallback.id;
-      }
+        if (!finalCategoryId) {
+          const fallback = await getUserDefaultCategory(req.user.id, tx);
+          finalCategoryId = fallback.id;
+        }
 
-      const resolvedMerchant =
-        pending.merchant
-          ? await resolveMerchantAlias(
-              req.user.id,
-              pending.merchant
-            )
+        const resolvedMerchant = pending.merchant
+          ? await resolveMerchantAlias(req.user.id, pending.merchant, tx)
           : null;
 
-      const expense =
-        await prisma.expense.create({
+        const expense = await tx.expense.create({
           data: {
-            amount:
-              pending.amount,
-
-            date:
-              pending.date,
-
-            note:
-              pending.note ||
-              pending.merchant,
-
-            merchant:
-              resolvedMerchant,
-
-            categoryId:
-              finalCategoryId,
-
-            userId:
-              req.user.id,
-
+            amount: pending.amount,
+            date: pending.date,
+            note: pending.note || pending.merchant,
+            merchant: resolvedMerchant,
+            categoryId: finalCategoryId,
+            userId: req.user.id,
             isRecurring: false,
             type: 'EXPENSE',
           },
         });
 
-      if (resolvedMerchant) {
-        await upsertManagedMerchant(
-          req.user.id,
-          resolvedMerchant
-        );
-      }
+        if (resolvedMerchant) {
+          await upsertManagedMerchant(req.user.id, resolvedMerchant, tx);
+        }
 
-      await prisma.pendingImport.update({
-        where: {
-          id: pending.id,
-        },
-        data: {
-          status: 'confirmed',
-        },
+        return { status: 200, expense };
       });
 
+      if (outcome.status !== 200) {
+        return res.status(outcome.status).json({ error: outcome.error });
+      }
+
       res.json({
-        message:
-          'Expense created from pending import.',
-        expense,
+        message: 'Expense created from pending import.',
+        expense: outcome.expense,
       });
     } catch (error) {
       console.error(
