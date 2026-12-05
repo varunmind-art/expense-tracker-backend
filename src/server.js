@@ -22,10 +22,14 @@ const {
   buildResetConsumeArgs,
 } = require('./lib/auth-tokens');
 const {
+  APP_UTC_OFFSET_MINUTES,
   isSupportedFrequency,
+  toCivil,
+  fromCivil,
   computeNextExecution,
   listDuePeriods,
   periodKey,
+  startOfAppDay,
 } = require('./lib/schedule');
 const {
   monthRange,
@@ -76,12 +80,37 @@ const {
   num,
 } = require('./lib/loans');
 
+const {
+  signGmailOAuthState,
+  verifyGmailOAuthState,
+  createGmailOAuthClient,
+  escapeHtml,
+  securityHeaders,
+  buildCorsOptions,
+  createRateLimiter,
+  normaliseEmail,
+  isValidEmail,
+  parsePositiveAmount,
+  parseOptionalDate,
+  validateEntryType,
+  validateBudgetPeriod,
+  parseBoundedInt,
+} = require('./lib/security');
+
 const prisma = new PrismaClient();
 const app = express();
 const PORT = process.env.PORT || 5001;
 
-app.use(cors());
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(securityHeaders);
+app.use(cors(buildCorsOptions(process.env)));
 app.use(express.json({ limit: '10mb' }));
+
+const authRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 25,
+});
 
 const transporter = nodemailer.createTransport({
   service: 'gmail',
@@ -259,8 +288,9 @@ const seedCategories = async (userId) => {
   await prisma.category.createMany({ data });
 };
 
-const getUserDefaultCategory = async (userId) => {
-  let category = await prisma.category.findFirst({
+const getUserDefaultCategory = async (userId, client) => {
+  const db = client || prisma;
+  let category = await db.category.findFirst({
     where: {
       userId,
       name: 'Other',
@@ -268,7 +298,7 @@ const getUserDefaultCategory = async (userId) => {
   });
 
   if (!category) {
-    category = await prisma.category.findFirst({
+    category = await db.category.findFirst({
       where: {
         userId,
       },
@@ -343,7 +373,8 @@ const upsertManagedMerchant = async (
 
   const resolved = await resolveMerchantAlias(
     userId,
-    name
+    name,
+    db
   );
 
   if (resolved !== name) {
@@ -423,7 +454,7 @@ const findOwnedCategory = (args) =>
 // 1. AUTH
 // ==========================================
 
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authRateLimiter, async (req, res) => {
   try {
     const {
       email,
@@ -437,10 +468,28 @@ app.post('/api/auth/register', async (req, res) => {
       });
     }
 
+    if (!isValidEmail(email)) {
+      return res.status(400).json({
+        error: 'Please enter a valid email address.',
+      });
+    }
+
+    const passwordError = validateNewPassword(password);
+    if (passwordError) {
+      return res.status(400).json({
+        error: passwordError,
+      });
+    }
+
+    const cleanEmail = normaliseEmail(email);
+
     const existing =
-      await prisma.user.findUnique({
+      await prisma.user.findFirst({
         where: {
-          email,
+          email: {
+            equals: cleanEmail,
+            mode: 'insensitive',
+          },
         },
       });
 
@@ -457,9 +506,9 @@ app.post('/api/auth/register', async (req, res) => {
 
     const user = await prisma.user.create({
       data: {
-        email,
+        email: cleanEmail,
         password: hashedPassword,
-        name,
+        name: typeof name === 'string' ? name.trim() || null : null,
       },
     });
 
@@ -474,7 +523,7 @@ app.post('/api/auth/register', async (req, res) => {
       token,
       user: {
         id: user.id,
-        email,
+        email: user.email,
         name: user.name,
       },
     });
@@ -487,7 +536,7 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authRateLimiter, async (req, res) => {
   try {
     const {
       email,
@@ -500,10 +549,14 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
+    const cleanEmail = normaliseEmail(email);
     const user =
-      await prisma.user.findUnique({
+      await prisma.user.findFirst({
         where: {
-          email,
+          email: {
+            equals: cleanEmail,
+            mode: 'insensitive',
+          },
         },
       });
 
@@ -533,7 +586,7 @@ app.post('/api/auth/login', async (req, res) => {
       token,
       user: {
         id: user.id,
-        email,
+        email: user.email,
         name: user.name,
       },
     });
@@ -548,18 +601,24 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.post(
   '/api/auth/forgot-password',
+  authRateLimiter,
   async (req, res) => {
     try {
       const {
         email,
       } = req.body;
 
-      const user =
-        await prisma.user.findUnique({
-          where: {
-            email,
-          },
-        });
+      const cleanEmail = normaliseEmail(email);
+      const user = cleanEmail
+        ? await prisma.user.findFirst({
+            where: {
+              email: {
+                equals: cleanEmail,
+                mode: 'insensitive',
+              },
+            },
+          })
+        : null;
 
       // P0 (A-2): every outcome maps to one identical public response, so the
       // response cannot reveal whether the address is registered. The decision
@@ -589,14 +648,16 @@ app.post(
         `${process.env.FRONTEND_URL}` +
         `/reset-password?token=${resetToken}`;
 
+      const safeName = escapeHtml(user.name || 'there');
+
       await transporter.sendMail({
         from:
           `"Expense Tracker" <` +
           `${process.env.EMAIL_USER}>`,
-        to: email,
+        to: user.email,
         subject: 'Reset Your Password',
         html:
-          `<p>Hi ${user.name || 'there'},</p>` +
+          `<p>Hi ${safeName},</p>` +
           `<p>Click <a href="${resetLink}">here</a> ` +
           `to reset your password. ` +
           `This link expires in 15 minutes.</p>`,
@@ -623,6 +684,7 @@ app.post(
 
 app.post(
   '/api/auth/reset-password',
+  authRateLimiter,
   async (req, res) => {
     try {
       const {
@@ -732,6 +794,83 @@ app.post(
   }
 );
 
+app.post(
+  '/api/auth/change-password',
+  authenticateToken,
+  authRateLimiter,
+  async (req, res) => {
+    try {
+      const { currentPassword, newPassword } = req.body;
+
+      if (!currentPassword || typeof currentPassword !== 'string') {
+        return res.status(400).json({
+          error: 'Current password is required.',
+        });
+      }
+
+      const passwordError = validateNewPassword(newPassword);
+      if (passwordError) {
+        return res.status(400).json({ error: passwordError });
+      }
+
+      const user = await prisma.user.findUnique({
+        where: { id: req.user.id },
+      });
+
+      if (!user) {
+        return res.status(401).json({ error: 'Account not found.' });
+      }
+
+      const valid = await bcrypt.compare(currentPassword, user.password);
+      if (!valid) {
+        return res.status(401).json({ error: 'Current password is incorrect.' });
+      }
+
+      const hashedPassword = await bcrypt.hash(newPassword, 10);
+      const updated = await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          password: hashedPassword,
+          tokenVersion: { increment: 1 },
+        },
+      });
+
+      // Return a fresh session token so the current device stays signed in
+      // while every other device is immediately revoked via tokenVersion.
+      const token = signSessionToken(updated, process.env.JWT_SECRET);
+      res.json({
+        message: 'Password changed. Other devices have been signed out.',
+        token,
+      });
+    } catch (error) {
+      console.error('Change password error:', error);
+      res.status(500).json({ error: 'Failed to change password.' });
+    }
+  }
+);
+
+app.post(
+  '/api/auth/logout-all',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      await prisma.user.update({
+        where: { id: req.user.id },
+        data: {
+          tokenVersion: { increment: 1 },
+        },
+      });
+
+      res.json({
+        message: 'Signed out of all devices.',
+      });
+    } catch (error) {
+      console.error('Logout all error:', error);
+      res.status(500).json({ error: 'Failed to sign out of all devices.' });
+    }
+  }
+);
+
 // ==========================================
 // 2. EXPENSES
 // ==========================================
@@ -754,18 +893,43 @@ app.get(
         userId: req.user.id,
       };
 
-      if (startDate) {
-        where.date = {
-          ...where.date,
-          gte: new Date(startDate),
-        };
-      }
+      const isCalendarDate = (v) =>
+        typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.trim());
 
-      if (endDate) {
-        where.date = {
-          ...where.date,
-          lte: new Date(endDate),
-        };
+      if (startDate || endDate) {
+        if (
+          (!startDate || isCalendarDate(startDate)) &&
+          (!endDate || isCalendarDate(endDate))
+        ) {
+          const parsedRange = rangeFromQueryParams({
+            startDate: startDate || undefined,
+            endDate: endDate || undefined,
+          });
+          if (!parsedRange.ok) {
+            return res.status(400).json({ error: parsedRange.error });
+          }
+          if (parsedRange.range) {
+            const dateFilter = {};
+            if (parsedRange.range.start) dateFilter.gte = parsedRange.range.start;
+            if (parsedRange.range.end) dateFilter.lt = parsedRange.range.end;
+            where.date = dateFilter;
+          }
+        } else {
+          const startParsed = parseOptionalDate(startDate, 'startDate');
+          if (!startParsed.ok) {
+            return res.status(400).json({ error: startParsed.error });
+          }
+          const endParsed = parseOptionalDate(endDate, 'endDate');
+          if (!endParsed.ok) {
+            return res.status(400).json({ error: endParsed.error });
+          }
+          const dateFilter = {};
+          if (startParsed.value) dateFilter.gte = startParsed.value;
+          if (endParsed.value) dateFilter.lte = endParsed.value;
+          if (Object.keys(dateFilter).length > 0) {
+            where.date = dateFilter;
+          }
+        }
       }
 
       if (categoryId) {
@@ -805,6 +969,24 @@ app.get(
         ];
       }
 
+      let take;
+      if (req.query.limit !== undefined && req.query.limit !== '') {
+        const parsedLimit = Number.parseInt(req.query.limit, 10);
+        if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 1000) {
+          return res.status(400).json({ error: 'limit must be an integer between 1 and 1000.' });
+        }
+        take = parsedLimit;
+      }
+
+      let skip;
+      if (req.query.offset !== undefined && req.query.offset !== '') {
+        const parsedOffset = Number.parseInt(req.query.offset, 10);
+        if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
+          return res.status(400).json({ error: 'offset must be a non-negative integer.' });
+        }
+        skip = parsedOffset;
+      }
+
       const expenses =
         await prisma.expense.findMany({
           where,
@@ -815,6 +997,8 @@ app.get(
           orderBy: {
             date: 'desc',
           },
+          ...(take !== undefined && { take }),
+          ...(skip !== undefined && { skip }),
         });
 
       res.json(expenses);
@@ -848,6 +1032,7 @@ app.post(
         accountId,
         source,
         externalRef,
+        paymentChannel,
       } = req.body;
 
       // Idempotency: a client (the Android app) may supply an externalRef scoped
@@ -875,6 +1060,12 @@ app.post(
 
       const normSource = rawSource === '' ? null : rawSource.toUpperCase();
       const normExternalRef = rawRef === '' ? null : rawRef;
+
+      const mode = normalisePaymentMode(paymentChannel);
+      if (!mode.ok) {
+        return res.status(400).json({ error: mode.error });
+      }
+      const normChannel = mode.value;
 
       // P0-8: the category must belong to the authenticated user. A foreign id
       // and a nonexistent one both yield the same 400, so the response cannot be
@@ -918,28 +1109,45 @@ app.post(
         }
       }
 
+      const parsedAmount = parsePositiveAmount(amount);
+      if (!parsedAmount.ok) {
+        return res.status(400).json({
+          error: parsedAmount.error,
+        });
+      }
+
+      const parsedDate = parseOptionalDate(date, 'date');
+      if (!parsedDate.ok) {
+        return res.status(400).json({
+          error: parsedDate.error,
+        });
+      }
+
+      const parsedType = validateEntryType(type);
+      if (!parsedType.ok) {
+        return res.status(400).json({
+          error: parsedType.error,
+        });
+      }
+
       const expense =
         await prisma.expense.create({
           data: {
-            amount: parseFloat(amount),
-            date: date
-              ? new Date(date)
-              : new Date(),
+            amount: parsedAmount.value,
+            date: parsedDate.value || new Date(),
             note,
             merchant: normMerchant,
             receiptUrl,
             isRecurring:
               isRecurring || false,
-            type:
-              type === 'SAVINGS'
-                ? 'SAVINGS'
-                : 'EXPENSE',
+            type: parsedType.value,
             userId: req.user.id,
             categoryId,
             accountId:
               accountId || null,
             source: normSource,
             externalRef: normExternalRef,
+            paymentChannel: normChannel,
           },
           include: {
             category: true,
@@ -988,6 +1196,7 @@ app.put(
         receiptUrl,
         type,
         accountId,
+        paymentChannel,
       } = req.body;
 
       // P0-8: the category must belong to the authenticated user. A foreign id
@@ -1022,6 +1231,11 @@ app.put(
         }
       }
 
+      const updateMode = normalisePaymentMode(paymentChannel);
+      if (!updateMode.ok) {
+        return res.status(400).json({ error: updateMode.error });
+      }
+
       const rawMerchant =
         merchant !== undefined
           ? normaliseMerchant(merchant)
@@ -1034,6 +1248,22 @@ app.put(
           )
         : rawMerchant;
 
+      const parsedAmount =
+        amount !== undefined ? parsePositiveAmount(amount) : { ok: true, value: undefined };
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
+
+      const parsedDate = parseOptionalDate(date, 'date');
+      if (!parsedDate.ok) {
+        return res.status(400).json({ error: parsedDate.error });
+      }
+
+      const parsedType = validateEntryType(type, { allowUndefined: true });
+      if (!parsedType.ok) {
+        return res.status(400).json({ error: parsedType.error });
+      }
+
       const expense =
         await prisma.expense.update({
           where: {
@@ -1041,20 +1271,27 @@ app.put(
             userId: req.user.id,
           },
           data: {
-            amount: parseFloat(amount),
-            date: new Date(date),
-            note,
+            ...(parsedAmount.value !== undefined && {
+              amount: parsedAmount.value,
+            }),
+            ...(parsedDate.value !== undefined && {
+              date: parsedDate.value,
+            }),
+            ...(note !== undefined && { note }),
             ...(merchant !== undefined && {
               merchant: normMerchant,
             }),
-            categoryId,
-            receiptUrl,
-            ...(type && {
-              type,
+            ...(categoryId !== undefined && { categoryId }),
+            ...(receiptUrl !== undefined && { receiptUrl }),
+            ...(parsedType.value !== undefined && {
+              type: parsedType.value,
             }),
             ...(accountId !== undefined && {
               accountId:
                 accountId || null,
+            }),
+            ...(paymentChannel !== undefined && {
+              paymentChannel: updateMode.value,
             }),
           },
           include: {
@@ -1153,6 +1390,81 @@ app.get(
       res.status(500).json({
         error: 'Export failed.',
       });
+    }
+  }
+);
+
+app.get(
+  '/api/export/json',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const userId = req.user.id;
+      const [
+        user,
+        categories,
+        accounts,
+        merchants,
+        expenses,
+        incomes,
+        budgets,
+        recurringRules,
+        pendingImports,
+        cardStatements,
+        accountTransfers,
+        loans,
+      ] = await Promise.all([
+        prisma.user.findUnique({
+          where: { id: userId },
+          select: { id: true, email: true, name: true, createdAt: true },
+        }),
+        prisma.category.findMany({ where: { userId }, orderBy: { name: 'asc' } }),
+        prisma.account.findMany({ where: { userId }, orderBy: { name: 'asc' } }),
+        prisma.merchant.findMany({ where: { userId }, orderBy: { name: 'asc' } }),
+        prisma.expense.findMany({ where: { userId }, orderBy: { date: 'desc' } }),
+        prisma.income.findMany({ where: { userId }, orderBy: { date: 'desc' } }),
+        prisma.budget.findMany({ where: { userId } }),
+        prisma.recurringRule.findMany({ where: { userId } }),
+        prisma.pendingImport.findMany({ where: { userId }, orderBy: { date: 'desc' } }),
+        prisma.cardStatement.findMany({ where: { userId }, orderBy: { statementDate: 'desc' } }),
+        prisma.accountTransfer.findMany({ where: { userId }, orderBy: { date: 'desc' } }),
+        prisma.loan.findMany({
+          where: { userId },
+          include: {
+            payments: { orderBy: { date: 'asc' } },
+            disbursements: { orderBy: { date: 'asc' } },
+            interestPostings: { orderBy: { date: 'asc' } },
+            rateChanges: { orderBy: { effectiveDate: 'asc' } },
+            emiSchedules: { orderBy: { sequence: 'asc' } },
+          },
+          orderBy: { createdAt: 'asc' },
+        }),
+      ]);
+
+      const snapshot = {
+        exportedAt: new Date().toISOString(),
+        version: 1,
+        user,
+        categories,
+        accounts,
+        merchants,
+        expenses,
+        incomes,
+        budgets,
+        recurringRules,
+        pendingImports,
+        cardStatements,
+        accountTransfers,
+        loans,
+      };
+
+      const filename = `expense-tracker-backup-${appLocalDateString(new Date())}.json`;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.attachment(filename);
+      res.send(JSON.stringify(snapshot, null, 2));
+    } catch (error) {
+      console.error('JSON backup export error:', error);
+      res.status(500).json({ error: 'Backup export failed.' });
     }
   }
 );
@@ -1716,12 +2028,15 @@ app.get(
       expenses.forEach((expense) => {
         const date =
           new Date(expense.date);
+        const appLocal = new Date(
+          date.getTime() + APP_UTC_OFFSET_MINUTES * 60000
+        );
 
         const dayOfWeek =
-          date.getDay();
+          appLocal.getUTCDay();
 
         const dayOfMonth =
-          date.getDate();
+          appLocal.getUTCDate();
 
         const week = Math.min(
           4,
@@ -1750,7 +2065,7 @@ app.get(
         ] += 1;
 
         byHour[
-          date.getHours()
+          appLocal.getUTCHours()
         ] += 1;
 
         totalVisits += 1;
@@ -2129,7 +2444,6 @@ app.post(
       res.status(500).json({
         error:
           'Failed to import merchants.',
-        details: error.message,
       });
     }
   }
@@ -2736,13 +3050,17 @@ app.post(
         accountId,
       } = req.body;
 
-      if (
-        !amount ||
-        parseFloat(amount) <= 0
-      ) {
+      const parsedAmount = parsePositiveAmount(amount);
+      if (!parsedAmount.ok) {
         return res.status(400).json({
-          error:
-            'A positive amount is required.',
+          error: parsedAmount.error,
+        });
+      }
+
+      const parsedDate = parseOptionalDate(date, 'date');
+      if (!parsedDate.ok) {
+        return res.status(400).json({
+          error: parsedDate.error,
         });
       }
 
@@ -2764,12 +3082,9 @@ app.post(
       const income =
         await prisma.income.create({
           data: {
-            amount:
-              parseFloat(amount),
+            amount: parsedAmount.value,
 
-            date: date
-              ? new Date(date)
-              : new Date(),
+            date: parsedDate.value || new Date(),
 
             note,
 
@@ -2799,6 +3114,59 @@ app.post(
         error:
           'Failed to create income.',
       });
+    }
+  }
+);
+
+app.put(
+  '/api/incomes/:id',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const { amount, date, note, source, accountId } = req.body;
+
+      const existing = await prisma.income.findFirst({
+        where: { id: req.params.id, userId: req.user.id },
+      });
+
+      if (!existing) {
+        return res.status(404).json({ error: 'Income not found.' });
+      }
+
+      const parsedAmount =
+        amount !== undefined ? parsePositiveAmount(amount) : { ok: true, value: undefined };
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
+
+      const parsedDate = parseOptionalDate(date, 'date');
+      if (!parsedDate.ok) {
+        return res.status(400).json({ error: parsedDate.error });
+      }
+
+      if (accountId) {
+        const account = await getOwnedAccount(req.user.id, accountId);
+        if (!account) {
+          return res.status(400).json({ error: 'Invalid account.' });
+        }
+      }
+
+      const updated = await prisma.income.update({
+        where: { id: existing.id },
+        data: {
+          ...(parsedAmount.value !== undefined && { amount: parsedAmount.value }),
+          ...(parsedDate.value !== undefined && { date: parsedDate.value }),
+          ...(note !== undefined && { note }),
+          ...(source !== undefined && { source: source || 'SALARY' }),
+          ...(accountId !== undefined && { accountId: accountId || null }),
+        },
+        include: { account: true },
+      });
+
+      res.json(updated);
+    } catch (error) {
+      console.error('Update income error:', error);
+      res.status(500).json({ error: 'Failed to update income.' });
     }
   }
 );
@@ -3174,22 +3542,65 @@ app.delete(
   authenticateToken,
   async (req, res) => {
     try {
-      await prisma.category.delete({
-        where: {
-          id: req.params.id,
-          userId: req.user.id,
-          isDefault: false,
-        },
+      const outcome = await prisma.$transaction(async (tx) => {
+        const category = await tx.category.findFirst({
+          where: {
+            id: req.params.id,
+            userId: req.user.id,
+          },
+        });
+
+        if (!category) {
+          return { status: 404, error: 'Category not found.' };
+        }
+
+        if (category.isDefault) {
+          return { status: 400, error: 'Default categories cannot be deleted.' };
+        }
+
+        // P0-1 data-safety guard: never cascade-delete financial history when
+        // a custom category is still referenced by expenses, budgets or rules.
+        const [expenseCount, budgetCount, recurringCount] = await Promise.all([
+          tx.expense.count({ where: { userId: req.user.id, categoryId: category.id } }),
+          tx.budget.count({ where: { userId: req.user.id, categoryId: category.id } }),
+          tx.recurringRule.count({ where: { userId: req.user.id, categoryId: category.id } }),
+        ]);
+
+        const parts = [];
+        if (expenseCount > 0) parts.push(`${expenseCount} expense${expenseCount === 1 ? '' : 's'}`);
+        if (budgetCount > 0) parts.push(`${budgetCount} budget${budgetCount === 1 ? '' : 's'}`);
+        if (recurringCount > 0) {
+          parts.push(`${recurringCount} recurring rule${recurringCount === 1 ? '' : 's'}`);
+        }
+
+        if (parts.length > 0) {
+          return {
+            status: 409,
+            error: `Cannot delete "${category.name}" while it is used by ${parts.join(', ')}. Reassign or remove them first.`,
+            usage: { expenses: expenseCount, budgets: budgetCount, recurringRules: recurringCount },
+          };
+        }
+
+        await tx.category.delete({
+          where: { id: category.id },
+        });
+
+        return { status: 200 };
       });
 
+      if (outcome.status !== 200) {
+        const body = { error: outcome.error };
+        if (outcome.usage) body.usage = outcome.usage;
+        return res.status(outcome.status).json(body);
+      }
+
       res.json({
-        message:
-          'Category deleted.',
+        message: 'Category deleted.',
       });
     } catch (error) {
+      console.error('Delete category error:', error);
       res.status(500).json({
-        error:
-          'Failed to delete category.',
+        error: 'Failed to delete category.',
       });
     }
   }
@@ -3360,20 +3771,29 @@ app.post(
           });
       }
 
+      const parsedAmount = parsePositiveAmount(amount);
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
+
+      const parsedPeriod = validateBudgetPeriod(period);
+      if (!parsedPeriod.ok) {
+        return res.status(400).json({ error: parsedPeriod.error });
+      }
+
+      const parsedStartDate = parseOptionalDate(startDate, 'startDate');
+      if (!parsedStartDate.ok) {
+        return res.status(400).json({ error: parsedStartDate.error });
+      }
+
       const budget =
         await prisma.budget.create({
           data: {
-            amount:
-              parseFloat(amount),
+            amount: parsedAmount.value,
 
-            period,
+            period: parsedPeriod.value,
 
-            startDate:
-              startDate
-                ? new Date(
-                    startDate
-                  )
-                : new Date(),
+            startDate: parsedStartDate.value || new Date(),
 
             userId:
               req.user.id,
@@ -3452,28 +3872,42 @@ app.put(
         });
       }
 
+      const parsedAmount =
+        amount !== undefined ? parsePositiveAmount(amount) : { ok: true, value: undefined };
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
+
+      const parsedPeriod = validateBudgetPeriod(period, { allowUndefined: true });
+      if (!parsedPeriod.ok) {
+        return res.status(400).json({ error: parsedPeriod.error });
+      }
+
+      const parsedStartDate = parseOptionalDate(startDate, 'startDate');
+      if (!parsedStartDate.ok) {
+        return res.status(400).json({ error: parsedStartDate.error });
+      }
+
       const updated =
         await prisma.budget.update({
           where: {
             id: req.params.id,
           },
           data: {
-            amount:
-              parseFloat(amount),
+            ...(parsedAmount.value !== undefined && {
+              amount: parsedAmount.value,
+            }),
 
-            ...(period && {
-              period,
+            ...(parsedPeriod.value !== undefined && {
+              period: parsedPeriod.value,
             }),
 
             ...(categoryId && {
               categoryId,
             }),
 
-            ...(startDate && {
-              startDate:
-                new Date(
-                  startDate
-                ),
+            ...(parsedStartDate.value !== undefined && {
+              startDate: parsedStartDate.value,
             }),
           },
 
@@ -3604,7 +4038,10 @@ app.post(
 
       if (
         !description ||
-        !amount ||
+        !String(description).trim() ||
+        amount === undefined ||
+        amount === null ||
+        amount === '' ||
         !frequency ||
         !categoryId
       ) {
@@ -3614,6 +4051,11 @@ app.post(
         });
       }
 
+      const parsedAmount = parsePositiveAmount(amount);
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
+
       // P0-4: one shared allowlist, used identically on create and update.
       if (!isSupportedFrequency(frequency)) {
         return res.status(400).json({
@@ -3621,40 +4063,36 @@ app.post(
         });
       }
 
+      const parsedDayOfMonth = parseBoundedInt(dayOfMonth, 1, 31, 'dayOfMonth');
+      if (!parsedDayOfMonth.ok) {
+        return res.status(400).json({ error: parsedDayOfMonth.error });
+      }
+
+      const parsedDayOfWeek = parseBoundedInt(dayOfWeek, 0, 6, 'dayOfWeek');
+      if (!parsedDayOfWeek.ok) {
+        return res.status(400).json({ error: parsedDayOfWeek.error });
+      }
+
       const nextExecution =
         computeNextExecution(
           frequency,
-          dayOfMonth,
-          dayOfWeek
+          parsedDayOfMonth.value,
+          parsedDayOfWeek.value
         );
 
       const rule =
         await prisma.recurringRule.create({
           data: {
             description:
-              description.trim(),
+              String(description).trim(),
 
-            amount:
-              parseFloat(amount),
+            amount: parsedAmount.value,
 
             frequency,
 
-            dayOfMonth:
-              dayOfMonth
-                ? parseInt(
-                    dayOfMonth
-                  )
-                : null,
+            dayOfMonth: parsedDayOfMonth.value,
 
-            dayOfWeek:
-              dayOfWeek !==
-                undefined &&
-              dayOfWeek !== null &&
-              dayOfWeek !== ''
-                ? parseInt(
-                    dayOfWeek
-                  )
-                : null,
+            dayOfWeek: parsedDayOfWeek.value,
 
             nextExecution,
             isActive: true,
@@ -3747,24 +4185,30 @@ app.put(
         });
       }
 
-      const newDayOfMonth =
-        dayOfMonth !== undefined
-          ? dayOfMonth
-            ? parseInt(
-                dayOfMonth
-              )
-            : null
-          : existing.dayOfMonth;
+      const parsedAmount =
+        amount !== undefined ? parsePositiveAmount(amount) : { ok: true, value: undefined };
+      if (!parsedAmount.ok) {
+        return res.status(400).json({ error: parsedAmount.error });
+      }
 
-      const newDayOfWeek =
+      const parsedDayOfMonth =
+        dayOfMonth !== undefined
+          ? parseBoundedInt(dayOfMonth, 1, 31, 'dayOfMonth')
+          : { ok: true, value: existing.dayOfMonth };
+      if (!parsedDayOfMonth.ok) {
+        return res.status(400).json({ error: parsedDayOfMonth.error });
+      }
+
+      const parsedDayOfWeek =
         dayOfWeek !== undefined
-          ? dayOfWeek !== null &&
-            dayOfWeek !== ''
-            ? parseInt(
-                dayOfWeek
-              )
-            : null
-          : existing.dayOfWeek;
+          ? parseBoundedInt(dayOfWeek, 0, 6, 'dayOfWeek')
+          : { ok: true, value: existing.dayOfWeek };
+      if (!parsedDayOfWeek.ok) {
+        return res.status(400).json({ error: parsedDayOfWeek.error });
+      }
+
+      const newDayOfMonth = parsedDayOfMonth.value;
+      const newDayOfWeek = parsedDayOfWeek.value;
 
       const shouldRecompute =
         frequency !== undefined ||
@@ -3780,14 +4224,11 @@ app.put(
           data: {
             ...(description && {
               description:
-                description.trim(),
+                String(description).trim(),
             }),
 
-            ...(amount && {
-              amount:
-                parseFloat(
-                  amount
-                ),
+            ...(parsedAmount.value !== undefined && {
+              amount: parsedAmount.value,
             }),
 
             ...(frequency && {
@@ -3927,14 +4368,7 @@ const processRecurringExpenses =
       '🔄 Running recurring job...'
     );
 
-    const today = options.now ? new Date(options.now) : new Date();
-
-    today.setHours(
-      0,
-      0,
-      0,
-      0
-    );
+    const today = startOfAppDay(options.now ? new Date(options.now) : new Date());
 
     const rules =
       await db.recurringRule.findMany({
@@ -4172,12 +4606,8 @@ if (!SCHEDULERS_DISABLED) {
 // 12. GMAIL
 // ==========================================
 
-const oauth2Client =
-  new google.auth.OAuth2(
-    process.env.GOOGLE_CLIENT_ID,
-    process.env.GOOGLE_CLIENT_SECRET,
-    process.env.GOOGLE_REDIRECT_URI
-  );
+// Per-request OAuth2 client factory lives in src/lib/security.js so concurrent
+// Gmail requests never share or overwrite credentials on a singleton client.
 
 const parseYesBankEmail = (
   subject,
@@ -4271,13 +4701,14 @@ const processGmailReceipts =
       );
     }
 
-    oauth2Client.setCredentials({
+    const userOAuthClient = createGmailOAuthClient(google);
+    userOAuthClient.setCredentials({
       refresh_token:
         user.gmailRefreshToken,
     });
 
     try {
-      await oauth2Client.refreshAccessToken();
+      await userOAuthClient.refreshAccessToken();
     } catch (error) {
       return console.error(
         '❌ Failed to refresh access token:',
@@ -4288,7 +4719,7 @@ const processGmailReceipts =
     const gmail =
       google.gmail({
         version: 'v1',
-        auth: oauth2Client,
+        auth: userOAuthClient,
       });
 
     const sevenDaysAgo =
@@ -4731,8 +5162,13 @@ app.get(
   '/api/auth/gmail',
   authenticateToken,
   (req, res) => {
+    const client = createGmailOAuthClient(google);
+    const signedState = signGmailOAuthState(
+      req.user.id,
+      process.env.JWT_SECRET
+    );
     const authUrl =
-      oauth2Client.generateAuthUrl({
+      client.generateAuthUrl({
         access_type: 'offline',
 
         scope: [
@@ -4741,8 +5177,7 @@ app.get(
 
         prompt: 'consent',
 
-        state:
-          req.user.id,
+        state: signedState,
 
         redirect_uri:
           process.env
@@ -4767,21 +5202,40 @@ app.get(
       return res
         .status(400)
         .send(
-          'Missing code or user ID'
+          'Missing code or state'
         );
     }
 
+    const verified = verifyGmailOAuthState(
+      String(state),
+      process.env.JWT_SECRET
+    );
+    if (!verified.ok) {
+      return res
+        .status(400)
+        .send('Invalid or expired OAuth state.');
+    }
+
     try {
+      const client = createGmailOAuthClient(google);
       const {
         tokens,
       } =
-        await oauth2Client.getToken(
-          code
+        await client.getToken(
+          String(code)
         );
+
+      if (!tokens.refresh_token) {
+        return res
+          .status(400)
+          .send(
+            'Google did not return a refresh token. Please remove existing app access in Google Account settings and reconnect.'
+          );
+      }
 
       await prisma.user.update({
         where: {
-          id: state,
+          id: verified.userId,
         },
         data: {
           gmailRefreshToken:
@@ -4801,6 +5255,44 @@ app.get(
       res.status(500).send(
         'Failed to connect Gmail.'
       );
+    }
+  }
+);
+
+app.post(
+  '/api/auth/gmail/disconnect',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const user = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { gmailRefreshToken: true },
+      });
+
+      if (user?.gmailRefreshToken) {
+        try {
+          const client = createGmailOAuthClient(google);
+          await client.revokeToken(user.gmailRefreshToken);
+        } catch (revokeErr) {
+          // Best-effort remote revoke; always clear local token below.
+          console.warn('Gmail token revoke warning:', revokeErr.message);
+        }
+      }
+
+      await prisma.user.update({
+        where: { id: req.user.id },
+        data: { gmailRefreshToken: null },
+      });
+
+      res.json({
+        connected: false,
+        message: 'Gmail disconnected successfully.',
+      });
+    } catch (error) {
+      console.error('Gmail disconnect error:', error);
+      res.status(500).json({
+        error: 'Failed to disconnect Gmail.',
+      });
     }
   }
 );
@@ -4925,6 +5417,17 @@ app.put(
           });
       }
 
+    const parsedAmount =
+      amount !== undefined ? parsePositiveAmount(amount) : { ok: true, value: undefined };
+    if (!parsedAmount.ok) {
+      return res.status(400).json({ error: parsedAmount.error });
+    }
+
+    const parsedDate = parseOptionalDate(date, 'date');
+    if (!parsedDate.ok) {
+      return res.status(400).json({ error: parsedDate.error });
+    }
+
     try {
       const pending =
         await prisma.pendingImport.update({
@@ -4934,18 +5437,21 @@ app.put(
           },
 
           data: {
-            amount:
-              parseFloat(amount),
+            ...(parsedAmount.value !== undefined && {
+              amount: parsedAmount.value,
+            }),
 
-            merchant,
+            ...(merchant !== undefined && { merchant }),
 
-            date:
-              new Date(date),
+            ...(parsedDate.value !== undefined && {
+              date: parsedDate.value,
+            }),
 
-            note,
+            ...(note !== undefined && { note }),
 
-            categoryId:
-              categoryId || null,
+            ...(categoryId !== undefined && {
+              categoryId: categoryId || null,
+            }),
           },
 
           include: {
@@ -4994,6 +5500,8 @@ app.post(
   async (req, res) => {
     const {
       categoryId,
+      paymentChannel,
+      accountId,
     } = req.body;
 
       // P0-8: the category must belong to the authenticated user. A foreign id
@@ -5013,9 +5521,21 @@ app.post(
           });
       }
 
+      const modeCheck = normalisePaymentMode(paymentChannel);
+      if (!modeCheck.ok) {
+        return res.status(400).json({ error: modeCheck.error });
+      }
+
+      if (accountId) {
+        const ownedAccount = await getOwnedAccount(req.user.id, accountId);
+        if (!ownedAccount) {
+          return res.status(400).json({ error: 'Invalid account.' });
+        }
+      }
+
     try {
-      const pending =
-        await prisma.pendingImport.findFirst({
+      const outcome = await prisma.$transaction(async (tx) => {
+        const pending = await tx.pendingImport.findFirst({
           where: {
             id: req.params.id,
             userId: req.user.id,
@@ -5023,82 +5543,67 @@ app.post(
           },
         });
 
-      if (!pending) {
-        return res.status(404).json({
-          error:
-            'Pending import not found.',
+        if (!pending) {
+          return { status: 404, error: 'Pending import not found.' };
+        }
+
+        // Atomic conditional claim: only one concurrent confirmation can
+        // transition a pending import from 'pending' to 'confirmed'.
+        const claimed = await tx.pendingImport.updateMany({
+          where: {
+            id: pending.id,
+            userId: req.user.id,
+            status: 'pending',
+          },
+          data: {
+            status: 'confirmed',
+          },
         });
-      }
 
-      let finalCategoryId =
-        categoryId ||
-        pending.categoryId;
+        if (claimed.count === 0) {
+          return { status: 409, error: 'Pending import was already confirmed.' };
+        }
 
-      if (!finalCategoryId) {
-        const fallback =
-          await getUserDefaultCategory(
-            req.user.id
-          );
+        let finalCategoryId = categoryId || pending.categoryId;
 
-        finalCategoryId =
-          fallback.id;
-      }
+        if (!finalCategoryId) {
+          const fallback = await getUserDefaultCategory(req.user.id, tx);
+          finalCategoryId = fallback.id;
+        }
 
-      const resolvedMerchant =
-        pending.merchant
-          ? await resolveMerchantAlias(
-              req.user.id,
-              pending.merchant
-            )
+        const resolvedMerchant = pending.merchant
+          ? await resolveMerchantAlias(req.user.id, pending.merchant, tx)
           : null;
 
-      const expense =
-        await prisma.expense.create({
+        const expense = await tx.expense.create({
           data: {
-            amount:
-              pending.amount,
-
-            date:
-              pending.date,
-
-            note:
-              pending.note ||
-              pending.merchant,
-
-            merchant:
-              resolvedMerchant,
-
-            categoryId:
-              finalCategoryId,
-
-            userId:
-              req.user.id,
-
+            amount: pending.amount,
+            date: pending.date,
+            note: pending.note || pending.merchant,
+            merchant: resolvedMerchant,
+            categoryId: finalCategoryId,
+            userId: req.user.id,
+            accountId: accountId || null,
+            paymentChannel: modeCheck.value,
             isRecurring: false,
             type: 'EXPENSE',
           },
         });
 
-      if (resolvedMerchant) {
-        await upsertManagedMerchant(
-          req.user.id,
-          resolvedMerchant
-        );
-      }
+        if (resolvedMerchant) {
+          await upsertManagedMerchant(req.user.id, resolvedMerchant, tx);
+        }
 
-      await prisma.pendingImport.update({
-        where: {
-          id: pending.id,
-        },
-        data: {
-          status: 'confirmed',
-        },
+        return { status: 200, expense };
       });
 
+      if (outcome.status !== 200) {
+        return res.status(outcome.status).json({ error: outcome.error });
+      }
+
       res.json({
-        message:
-          'Expense created from pending import.',
-        expense,
+        message: 'Expense created from pending import.',
+        expense: outcome.expense,
       });
     } catch (error) {
       console.error(
@@ -7148,24 +7653,626 @@ app.get(
     })
 );
 
+app.get('/health', async (req, res) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    res.status(200).json({
+      status: 'ok',
+      db: 'connected',
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    console.error('Health check failed:', error.message);
+    res.status(503).json({
+      status: 'error',
+      db: 'disconnected',
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
 // Only bind a port when run directly. Importing the module (integration tests)
 // must not open a listener.
+// ==========================================
+// 20. PAYMENT SOURCES, CARD STATEMENTS, TRANSFERS
+// ==========================================
+
+/** Money maths in paise so sums never drift. */
+const psrcPaise = (value) => Math.round(Number(value || 0) * 100);
+const psrcFrom = (paise) => Number((paise / 100).toFixed(2));
+
+/** The billing cycle containing `reference`, given a cycle day (1-28) in IST. */
+const psrcCycleBounds = (cycleDay, reference) => {
+  const day = Number.isInteger(cycleDay) && cycleDay >= 1 && cycleDay <= 28 ? cycleDay : 1;
+  const civil = toCivil(new Date(reference));
+
+  let startYear = civil.year;
+  let startMonth = civil.monthIndex;
+  if (civil.day < day) {
+    startMonth -= 1;
+    if (startMonth < 0) {
+      startMonth = 11;
+      startYear -= 1;
+    }
+  }
+
+  const start = fromCivil(startYear, startMonth, day);
+  const end = fromCivil(startYear, startMonth + 1, day);
+  const previousStart = fromCivil(startYear, startMonth - 1, day);
+  return { start, end, previousStart };
+};
+
+const psrcMonthKey = (date) => {
+  const civil = toCivil(new Date(date));
+  return `${civil.year}-${String(civil.monthIndex + 1).padStart(2, '0')}`;
+};
+
+app.patch(
+  '/api/accounts/:id/card-settings',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const account = await getOwnedAccount(req.user.id, req.params.id);
+      if (!account) return res.status(404).json({ error: 'Account not found.' });
+
+      const parseDay = (value) =>
+        value === null || value === undefined || value === ''
+          ? null
+          : Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= 28
+            ? Number(value)
+            : undefined;
+
+      const cycleDay = parseDay(req.body.billingCycleDay);
+      const dueDay = parseDay(req.body.paymentDueDay);
+      if (cycleDay === undefined || dueDay === undefined) {
+        return res.status(400).json({ error: 'Billing cycle and due day must be 1-28.' });
+      }
+
+      const updated = await prisma.account.update({
+        where: { id: account.id },
+        data: { billingCycleDay: cycleDay, paymentDueDay: dueDay },
+      });
+      res.json(updated);
+    } catch (error) {
+      console.error('Card settings error:', error);
+      res.status(500).json({ error: 'Failed to update card settings.' });
+    }
+  }
+);
+
+/**
+ * Account-level spending, and for a card the statement position.
+ *
+ * Everything here is "tracked": the app has no bank feed, so a calculated figure
+ * is never presented as a bank-confirmed outstanding balance.
+ */
+app.get(
+  '/api/accounts/:id/overview',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const account = await getOwnedAccount(req.user.id, req.params.id);
+      if (!account) return res.status(404).json({ error: 'Account not found.' });
+
+      const isCard = account.type === 'CREDIT_CARD';
+      const now = new Date();
+
+      const [expenses, transfers, statements] = await Promise.all([
+        prisma.expense.findMany({
+          where: { userId: req.user.id, accountId: account.id, type: 'EXPENSE' },
+          include: { category: true },
+          orderBy: { date: 'desc' },
+        }),
+        prisma.accountTransfer.findMany({
+          where: { userId: req.user.id, OR: [{ fromAccountId: account.id }, { toAccountId: account.id }] },
+          orderBy: { date: 'desc' },
+        }),
+        isCard
+          ? prisma.cardStatement.findMany({
+              where: { userId: req.user.id, accountId: account.id },
+              orderBy: { periodEnd: 'desc' },
+            })
+          : Promise.resolve([]),
+      ]);
+
+      const totalPaise = expenses.reduce((sum, e) => sum + psrcPaise(e.amount), 0);
+
+      const byCategoryMap = new Map();
+      const byMonthMap = new Map();
+      for (const expense of expenses) {
+        const key = expense.categoryId;
+        const bucket = byCategoryMap.get(key) || {
+          categoryId: key,
+          name: expense.category?.name || 'Uncategorised',
+          paise: 0,
+        };
+        bucket.paise += psrcPaise(expense.amount);
+        byCategoryMap.set(key, bucket);
+
+        const month = psrcMonthKey(expense.date);
+        byMonthMap.set(month, (byMonthMap.get(month) || 0) + psrcPaise(expense.amount));
+      }
+
+      const cycle = psrcCycleBounds(account.billingCycleDay, now);
+      const inCycle = (start, end) =>
+        expenses
+          .filter((e) => new Date(e.date) >= start && new Date(e.date) < end)
+          .reduce((sum, e) => sum + psrcPaise(e.amount), 0);
+
+      const latest = statements[0] || null;
+      let statement = null;
+
+      if (latest) {
+        const paidPaise = transfers
+          .filter((t) => t.statementId === latest.id)
+          .reduce((sum, t) => sum + psrcPaise(t.amount), 0);
+        const duePaise = Math.max(0, psrcPaise(latest.amount) - paidPaise);
+        statement = {
+          id: latest.id,
+          periodStart: latest.periodStart,
+          periodEnd: latest.periodEnd,
+          statementDate: latest.statementDate,
+          dueDate: latest.dueDate,
+          amount: psrcFrom(psrcPaise(latest.amount)),
+          paid: psrcFrom(paidPaise),
+          remaining: psrcFrom(duePaise),
+          reference: latest.reference,
+          note: latest.note,
+        };
+      }
+
+      // Billed = spending up to the last statement period end; unbilled = after it.
+      const billedPaise = latest
+        ? expenses
+            .filter((e) => new Date(e.date) <= new Date(latest.periodEnd))
+            .reduce((sum, e) => sum + psrcPaise(e.amount), 0)
+        : 0;
+
+      const cardPayments = transfers
+        .filter((t) => t.toAccountId === account.id)
+        .map((t) => ({
+          id: t.id,
+          date: t.date,
+          amount: psrcFrom(psrcPaise(t.amount)),
+          fromAccountId: t.fromAccountId,
+          statementId: t.statementId,
+          reference: t.reference,
+          status: t.status,
+        }));
+
+      const bankSettlements = transfers
+        .filter((t) => t.fromAccountId === account.id && t.toAccountId !== account.id)
+        .map((t) => ({
+          id: t.id,
+          date: t.date,
+          amount: psrcFrom(psrcPaise(t.amount)),
+          toAccountId: t.toAccountId,
+          statementId: t.statementId,
+          reference: t.reference,
+          status: t.status,
+        }));
+
+      res.json({
+        account,
+        type: account.type,
+        currency: account.currency || 'INR',
+        // Never labelled as a bank-confirmed balance.
+        trackedSpending: psrcFrom(totalPaise),
+        expenseCount: expenses.length,
+        byCategory: [...byCategoryMap.values()]
+          .map((c) => ({ categoryId: c.categoryId, name: c.name, amount: psrcFrom(c.paise) }))
+          .sort((a, b) => b.amount - a.amount),
+        byMonth: [...byMonthMap.entries()]
+          .map(([month, paise]) => ({ month, amount: psrcFrom(paise) }))
+          .sort((a, b) => a.month.localeCompare(b.month)),
+        currentCycle: {
+          start: cycle.start,
+          end: cycle.end,
+          amount: psrcFrom(inCycle(cycle.start, cycle.end)),
+        },
+        previousCycle: {
+          start: cycle.previousStart,
+          end: cycle.start,
+          amount: psrcFrom(inCycle(cycle.previousStart, cycle.start)),
+        },
+        billed: psrcFrom(billedPaise),
+        unbilled: psrcFrom(totalPaise - billedPaise),
+        statement,
+        statements: statements.map((s) => ({
+          id: s.id,
+          periodStart: s.periodStart,
+          periodEnd: s.periodEnd,
+          statementDate: s.statementDate,
+          dueDate: s.dueDate,
+          amount: psrcFrom(psrcPaise(s.amount)),
+          reference: s.reference,
+          note: s.note,
+        })),
+        cardPayments,
+        bankSettlements,
+        transactions: expenses.slice(0, 100).map((e) => ({
+          id: e.id,
+          date: e.date,
+          amount: psrcFrom(psrcPaise(e.amount)),
+          merchant: e.merchant,
+          note: e.note,
+          category: e.category?.name || null,
+          paymentChannel: e.paymentChannel,
+        })),
+      });
+    } catch (error) {
+      console.error('Account overview error:', error);
+      res.status(500).json({ error: 'Failed to build the account overview.' });
+    }
+  }
+);
+
+app.get('/api/card-statements', authenticateToken, async (req, res) => {
+  try {
+    const where = { userId: req.user.id };
+    if (req.query.accountId) where.accountId = req.query.accountId;
+    const statements = await prisma.cardStatement.findMany({
+      where,
+      orderBy: { periodEnd: 'desc' },
+    });
+    res.json(statements);
+  } catch (error) {
+    console.error('List statements error:', error);
+    res.status(500).json({ error: 'Failed to list statements.' });
+  }
+});
+
+app.post('/api/card-statements', authenticateToken, async (req, res) => {
+  try {
+    const { accountId, periodStart, periodEnd, statementDate, dueDate, amount, reference, note } = req.body;
+
+    const account = await getOwnedAccount(req.user.id, accountId);
+    if (!account) return res.status(404).json({ error: 'Account not found.' });
+    if (account.type !== 'CREDIT_CARD') {
+      return res.status(400).json({ error: 'Statements are only supported for credit cards.' });
+    }
+
+    const dates = [periodStart, periodEnd, statementDate, dueDate].map((d) => new Date(d));
+    if (dates.some((d) => Number.isNaN(d.getTime()))) {
+      return res.status(400).json({ error: 'Invalid statement dates.' });
+    }
+    const value = Number(amount);
+    if (!Number.isFinite(value) || value <= 0) {
+      return res.status(400).json({ error: 'Statement amount must be positive.' });
+    }
+
+    const statement = await prisma.cardStatement.create({
+      data: {
+        userId: req.user.id,
+        accountId: account.id,
+        periodStart: dates[0],
+        periodEnd: dates[1],
+        statementDate: dates[2],
+        dueDate: dates[3],
+        amount: value,
+        reference: reference?.trim() || null,
+        note: note?.trim() || null,
+      },
+    });
+    res.status(201).json(statement);
+  } catch (error) {
+    console.error('Create statement error:', error);
+    res.status(500).json({ error: 'Failed to record the statement.' });
+  }
+});
+
+app.put('/api/card-statements/:id', authenticateToken, async (req, res) => {
+  try {
+    const existing = await prisma.cardStatement.findFirst({
+      where: { id: req.params.id, userId: req.user.id },
+    });
+    if (!existing) return res.status(404).json({ error: 'Statement not found.' });
+
+    const { periodStart, periodEnd, statementDate, dueDate, amount, reference, note } = req.body;
+    const data = {};
+
+    for (const [key, raw] of Object.entries({ periodStart, periodEnd, statementDate, dueDate })) {
+      if (raw !== undefined) {
+        const parsed = parseOptionalDate(raw, key);
+        if (!parsed.ok || !parsed.value) {
+          return res.status(400).json({ error: `Invalid ${key}.` });
+        }
+        data[key] = parsed.value;
+      }
+    }
+
+    if (amount !== undefined) {
+      const parsedAmount = parsePositiveAmount(amount);
+      if (!parsedAmount.ok) return res.status(400).json({ error: parsedAmount.error });
+      data.amount = parsedAmount.value;
+    }
+
+    if (reference !== undefined) data.reference = reference?.trim() || null;
+    if (note !== undefined) data.note = note?.trim() || null;
+
+    const updated = await prisma.cardStatement.update({
+      where: { id: existing.id },
+      data,
+    });
+    res.json(updated);
+  } catch (error) {
+    console.error('Update statement error:', error);
+    res.status(500).json({ error: 'Failed to update the statement.' });
+  }
+});
+
+app.delete('/api/card-statements/:id', authenticateToken, async (req, res) => {
+  try {
+    const existing = await prisma.cardStatement.findFirst({
+      where: { id: req.params.id, userId: req.user.id },
+    });
+    if (!existing) return res.status(404).json({ error: 'Statement not found.' });
+
+    await prisma.cardStatement.delete({ where: { id: existing.id } });
+    res.json({ message: 'Statement deleted.' });
+  } catch (error) {
+    console.error('Delete statement error:', error);
+    res.status(500).json({ error: 'Failed to delete the statement.' });
+  }
+});
+
+app.get('/api/account-transfers', authenticateToken, async (req, res) => {
+  try {
+    const transfers = await prisma.accountTransfer.findMany({
+      where: { userId: req.user.id },
+      orderBy: { date: 'desc' },
+    });
+    res.json(transfers);
+  } catch (error) {
+    console.error('List transfers error:', error);
+    res.status(500).json({ error: 'Failed to list transfers.' });
+  }
+});
+
+/**
+ * Records a settlement between the user's own accounts (e.g. paying the card bill
+ * from the bank). This is never an Expense and never touches spending totals.
+ */
+app.post('/api/account-transfers', authenticateToken, async (req, res) => {
+  try {
+    const { fromAccountId, toAccountId, date, amount, statementId, reference, note, status } = req.body;
+
+    const [from, to] = await Promise.all([
+      getOwnedAccount(req.user.id, fromAccountId),
+      getOwnedAccount(req.user.id, toAccountId),
+    ]);
+    if (!from || !to) return res.status(404).json({ error: 'Account not found.' });
+    if (from.id === to.id) {
+      return res.status(400).json({ error: 'Transfer accounts must differ.' });
+    }
+
+    const when = new Date(date);
+    if (Number.isNaN(when.getTime())) return res.status(400).json({ error: 'Invalid date.' });
+
+    const value = Number(amount);
+    if (!Number.isFinite(value) || value <= 0) {
+      return res.status(400).json({ error: 'Amount must be positive.' });
+    }
+
+    if (statementId) {
+      const statement = await prisma.cardStatement.findFirst({
+        where: { id: statementId, userId: req.user.id },
+      });
+      if (!statement) return res.status(404).json({ error: 'Statement not found.' });
+    }
+
+    const transfer = await prisma.accountTransfer.create({
+      data: {
+        userId: req.user.id,
+        fromAccountId: from.id,
+        toAccountId: to.id,
+        date: when,
+        amount: value,
+        statementId: statementId || null,
+        reference: reference?.trim() || null,
+        note: note?.trim() || null,
+        status: status === 'PENDING' ? 'PENDING' : 'CONFIRMED',
+      },
+    });
+    res.status(201).json(transfer);
+  } catch (error) {
+    if (error.code === 'P2002') {
+      return res.status(409).json({ error: 'This payment was already recorded.', code: 'DUPLICATE_TRANSFER' });
+    }
+    console.error('Create transfer error:', error);
+    res.status(500).json({ error: 'Failed to record the payment.' });
+  }
+});
+
+app.delete('/api/account-transfers/:id', authenticateToken, async (req, res) => {
+  try {
+    const existing = await prisma.accountTransfer.findFirst({
+      where: { id: req.params.id, userId: req.user.id },
+    });
+    if (!existing) return res.status(404).json({ error: 'Payment record not found.' });
+
+    await prisma.accountTransfer.delete({ where: { id: existing.id } });
+    res.json({ message: 'Payment record deleted.' });
+  } catch (error) {
+    console.error('Delete transfer error:', error);
+    res.status(500).json({ error: 'Failed to delete the payment record.' });
+  }
+});
+
+/** Compact payment-account summary used by Web & Android (batched, no N+1). */
+app.get('/api/payment-accounts', authenticateToken, async (req, res) => {
+  try {
+    const accounts = await prisma.account.findMany({
+      where: { userId: req.user.id, isActive: true },
+      orderBy: [{ type: 'asc' }, { name: 'asc' }],
+    });
+
+    if (accounts.length === 0) {
+      return res.json({ accounts: [] });
+    }
+
+    const accountIds = accounts.map((a) => a.id);
+    const cardAccountIds = accounts
+      .filter((a) => a.type === 'CREDIT_CARD')
+      .map((a) => a.id);
+
+    const [expenseSums, allCardStatements] = await Promise.all([
+      prisma.expense.groupBy({
+        by: ['accountId'],
+        where: {
+          userId: req.user.id,
+          accountId: { in: accountIds },
+          type: 'EXPENSE',
+        },
+        _sum: { amount: true },
+      }),
+      cardAccountIds.length > 0
+        ? prisma.cardStatement.findMany({
+            where: {
+              userId: req.user.id,
+              accountId: { in: cardAccountIds },
+            },
+            orderBy: { periodEnd: 'desc' },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const trackedByAccount = new Map();
+    for (const row of expenseSums) {
+      if (row.accountId) {
+        trackedByAccount.set(row.accountId, Math.round(Number(row._sum.amount || 0) * 100));
+      }
+    }
+
+    const latestStatementByAccount = new Map();
+    for (const stmt of allCardStatements) {
+      if (!latestStatementByAccount.has(stmt.accountId)) {
+        latestStatementByAccount.set(stmt.accountId, stmt);
+      }
+    }
+
+    const latestStatementIds = [...latestStatementByAccount.values()].map((s) => s.id);
+    const paymentSums = latestStatementIds.length > 0
+      ? await prisma.accountTransfer.groupBy({
+          by: ['statementId'],
+          where: {
+            userId: req.user.id,
+            statementId: { in: latestStatementIds },
+          },
+          _sum: { amount: true },
+        })
+      : [];
+
+    const paidByStatement = new Map();
+    for (const row of paymentSums) {
+      if (row.statementId) {
+        paidByStatement.set(row.statementId, Math.round(Number(row._sum.amount || 0) * 100));
+      }
+    }
+
+    const summaries = accounts.map((account) => {
+      const trackedPaise = trackedByAccount.get(account.id) || 0;
+      let due = null;
+      if (account.type === 'CREDIT_CARD') {
+        const statement = latestStatementByAccount.get(account.id);
+        if (statement) {
+          const paidPaise = paidByStatement.get(statement.id) || 0;
+          const stmtPaise = Math.round(Number(statement.amount || 0) * 100);
+          due = Math.max(0, stmtPaise - paidPaise) / 100;
+        }
+      }
+
+      return {
+        id: account.id,
+        name: account.name,
+        type: account.type,
+        institution: account.institution,
+        last4: account.last4,
+        currency: account.currency,
+        trackedSpending: trackedPaise / 100,
+        statementDue: due,
+      };
+    });
+
+    res.json({ accounts: summaries });
+  } catch (error) {
+    console.error('Payment accounts error:', error);
+    res.status(500).json({ error: 'Failed to load payment accounts.' });
+  }
+});
+
+
+// Payment modes accepted from the web form and the Android app. The column is
+// Expense.paymentChannel; "payment mode" is the same concept and reuses it
+// rather than adding a duplicate field.
+const PAYMENT_MODES = ['UPI', 'CARD', 'DEBIT_CARD', 'BANK_TRANSFER', 'CASH', 'WALLET', 'OTHER'];
+
+const PAYMENT_MODE_ALIASES = {
+  'CREDIT CARD': 'CARD',
+  'CREDIT CARD (DIRECT)': 'CARD',
+  'CREDIT_CARD': 'CARD',
+  'CARD': 'CARD',
+  'DEBIT CARD': 'DEBIT_CARD',
+  'DEBIT_CARD': 'DEBIT_CARD',
+  'BANK TRANSFER': 'BANK_TRANSFER',
+  'BANK_TRANSFER': 'BANK_TRANSFER',
+  'NETBANKING': 'BANK_TRANSFER',
+  'CASH': 'CASH',
+  'WALLET': 'WALLET',
+  'UPI': 'UPI',
+  'OTHER': 'OTHER',
+};
+
+/**
+ * @returns {{ok: boolean, value?: string|null, error?: string}}
+ */
+const normalisePaymentMode = (value) => {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false, error: 'Payment mode must be a string.' };
+  const trimmed = value.trim();
+  if (trimmed === '') return { ok: true, value: null };
+  const key = trimmed.toUpperCase();
+  const mapped = PAYMENT_MODE_ALIASES[key] || (PAYMENT_MODES.includes(key) ? key : null);
+  if (!mapped) return { ok: false, error: 'Invalid payment mode.' };
+  return { ok: true, value: mapped };
+};
+
 const START_SERVER = require.main === module;
 
 if (START_SERVER) {
-  app.listen(PORT, () => {
-  console.log(
-    `Server running on port ${PORT}`
-  );
+  const server = app.listen(PORT, () => {
+    console.log(
+      `Server running on port ${PORT}`
+    );
 
-  console.log(
-    `Email configured for: ${process.env.EMAIL_USER}`
-  );
+    console.log(
+      `Email configured for: ${process.env.EMAIL_USER}`
+    );
 
-  console.log(
-    'Recurring job scheduled daily at 18:30 UTC (00:00 IST).'
-  );
+    console.log(
+      'Recurring job scheduled daily at 18:30 UTC (00:00 IST).'
+    );
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}. Shutting down gracefully...`);
+    server.close(async () => {
+      try {
+        await prisma.$disconnect();
+      } catch (err) {
+        console.error('Error disconnecting Prisma:', err);
+      } finally {
+        process.exit(0);
+      }
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 module.exports = {

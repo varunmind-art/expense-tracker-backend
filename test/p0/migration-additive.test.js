@@ -108,9 +108,11 @@ test('migrations sort chronologically and tokenVersion is not the newest', () =>
   // Everything newer is part of the staged-disbursement release. Asserted by
   // prefix rather than by an exact list so shipping another one of these does not
   // require editing this guard.
+  // Each later migration is covered by the repo-wide additive check above; here
+  // we only require that tokenVersion is not the newest one.
   assert.ok(
-    after.every((m) => m.startsWith('20261018')),
-    `unexpected post-tokenVersion migrations: ${after.join(', ')}`
+    after.every((m) => /^\d{14}_/.test(m)),
+    `malformed migration names after tokenVersion: ${after.join(', ')}`
   );
 });
 

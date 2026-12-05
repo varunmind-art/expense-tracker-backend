@@ -209,6 +209,21 @@ const periodKey = (date) => {
   return `${civil.year}-${String(civil.monthIndex + 1).padStart(2, '0')}-${String(civil.day).padStart(2, '0')}`;
 };
 
+/**
+ * The instant at application-local (IST) midnight for the civil date containing
+ * `instant`. Never uses host-local `setHours`, so a 00:00 IST cron running on a
+ * UTC host (18:30 UTC) yields 18:30 UTC of that civil day rather than truncating
+ * back to 00:00 UTC.
+ */
+const startOfAppDay = (instant = new Date()) => {
+  const d = instant instanceof Date ? instant : new Date(instant);
+  if (!isUsableDate(d)) {
+    return null;
+  }
+  const civil = toCivil(d);
+  return fromCivil(civil.year, civil.monthIndex, civil.day);
+};
+
 module.exports = {
   FREQUENCIES,
   MAX_CATCH_UP_PERIODS,
@@ -223,4 +238,5 @@ module.exports = {
   computeNextExecution,
   listDuePeriods,
   periodKey,
+  startOfAppDay,
 };
