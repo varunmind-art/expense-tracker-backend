@@ -7412,6 +7412,24 @@ app.get(
     })
 );
 
+app.get('/health', async (req, res) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    res.status(200).json({
+      status: 'ok',
+      db: 'connected',
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    console.error('Health check failed:', error.message);
+    res.status(503).json({
+      status: 'error',
+      db: 'disconnected',
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
 // Only bind a port when run directly. Importing the module (integration tests)
 // must not open a listener.
 // ==========================================
@@ -7859,20 +7877,39 @@ const normalisePaymentMode = (value) => {
 const START_SERVER = require.main === module;
 
 if (START_SERVER) {
-  
-app.listen(PORT, () => {
-  console.log(
-    `Server running on port ${PORT}`
-  );
+  const server = app.listen(PORT, () => {
+    console.log(
+      `Server running on port ${PORT}`
+    );
 
-  console.log(
-    `Email configured for: ${process.env.EMAIL_USER}`
-  );
+    console.log(
+      `Email configured for: ${process.env.EMAIL_USER}`
+    );
 
-  console.log(
-    'Recurring job scheduled daily at 18:30 UTC (00:00 IST).'
-  );
+    console.log(
+      'Recurring job scheduled daily at 18:30 UTC (00:00 IST).'
+    );
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}. Shutting down gracefully...`);
+    server.close(async () => {
+      try {
+        await prisma.$disconnect();
+      } catch (err) {
+        console.error('Error disconnecting Prisma:', err);
+      } finally {
+        process.exit(0);
+      }
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 module.exports = {
