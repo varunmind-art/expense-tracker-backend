@@ -9,6 +9,8 @@ on:
 jobs:
   test-and-verify:
     runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql://ci:ci@localhost:5432/ci_placeholder
 
     steps:
       - name: Checkout repository
@@ -29,5 +31,12 @@ jobs:
       - name: Generate and verify Prisma Client
         run: npm run build
 
-      - name: Run offline unit & regression tests
+      - name: Run offline unit & regression tests (IST)
+        env:
+          TZ: Asia/Kolkata
         run: npm test
+
+      - name: Verify timezone-invariant scheduling & security under TZ=UTC
+        env:
+          TZ: UTC
+        run: node --test test/p0/schedule-timezone.test.js test/p0/m1-data-safety.test.js test/p0/m2-security-validation.test.js test/p0/m4-crud-and-perf.test.js
