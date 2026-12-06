@@ -9,6 +9,14 @@ const {
   parsePositiveAmount,
   parseOptionalDate,
 } = require('../lib/security');
+const {
+  YES_BANK_INBOX_QUERY,
+  getHeader,
+  extractEmailBody,
+  isYesBankTransactionAlert,
+  parseYesBankEmail,
+  listAllMatchingMessageIds,
+} = require('../lib/gmailParser');
 
 const registerGmailRoutes = (app, { prisma, authenticateToken, helpers }) => {
   const {
@@ -28,69 +36,10 @@ const registerGmailRoutes = (app, { prisma, authenticateToken, helpers }) => {
 // Per-request OAuth2 client factory lives in src/lib/security.js so concurrent
 // Gmail requests never share or overwrite credentials on a singleton client.
 
-const parseYesBankEmail = (
-  subject,
-  body
-) => {
-  const result = {
-    amount: null,
-    merchant: null,
-  };
-
-  let amountMatch =
-    body.match(
-      /(?:INR|₹)\s*([\d,]+(?:\.\d{2})?)/i
-    );
-
-  if (!amountMatch) {
-    amountMatch =
-      body.match(
-        /([\d,]+\.\d{2})\s*(?:has been spent|spent on)/i
-      );
-  }
-
-  if (!amountMatch) {
-    amountMatch =
-      subject.match(
-        /(?:INR|₹)?\s*([\d,]+(?:\.\d{2})?)/i
-      );
-  }
-
-  if (amountMatch) {
-    result.amount =
-      parseFloat(
-        amountMatch[1].replace(
-          /,/g,
-          ''
-        )
-      );
-  }
-
-  let merchantMatch =
-    body.match(
-      /at\s+([A-Za-z0-9\s\.\-_]+?)(?:\s+on\s+|\s+for\s+|\s*$)/i
-    );
-
-  if (!merchantMatch) {
-    merchantMatch =
-      body.match(
-        /at\s+([^\n,]+)/i
-      );
-  }
-
-  if (!merchantMatch) {
-    merchantMatch =
-      subject.match(
-        /at\s+([A-Za-z0-9\s\.\-_]+)/i
-      );
-  }
-
-  if (merchantMatch) {
-    result.merchant =
-      merchantMatch[1].trim();
-  }
-
-  return result;
+const createSyncError = (message, statusCode = 500) => {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
 };
 
 const processGmailReceipts =
@@ -107,16 +56,15 @@ const processGmailReceipts =
       });
 
     if (!user) {
-      return console.log(
-        `❌ User ${userId} not found`
-      );
+      throw createSyncError('User not found.', 404);
     }
 
     if (
       !user.gmailRefreshToken
     ) {
-      return console.log(
-        `❌ No Gmail refresh token for user ${userId}`
+      throw createSyncError(
+        'Gmail is not connected. Connect Gmail in Settings first.',
+        400
       );
     }
 
@@ -127,11 +75,18 @@ const processGmailReceipts =
     });
 
     try {
-      await userOAuthClient.refreshAccessToken();
+      const tokenRes = await userOAuthClient.getAccessToken();
+      if (!tokenRes?.token) {
+        throw new Error('Empty access token returned by Google OAuth.');
+      }
     } catch (error) {
-      return console.error(
-        '❌ Failed to refresh access token:',
+      console.error(
+        '❌ Failed to refresh Gmail access token:',
         error.message
+      );
+      throw createSyncError(
+        'Gmail authorization expired or was revoked. Please disconnect and reconnect Gmail in Settings.',
+        401
       );
     }
 
@@ -148,7 +103,7 @@ const processGmailReceipts =
       sevenDaysAgo.getDate() - 7
     );
 
-    const query =
+    const recentReceiptsQuery =
       `from:(amazon.in OR amazonpay.in OR ` +
       `swiggy.in OR zomato.com OR uber.com OR ` +
       `flipkart.com OR yesbank.in OR ` +
@@ -159,19 +114,23 @@ const processGmailReceipts =
           1000
       )}`;
 
+    // 1. Fetch ALL "YES BANK - Transaction Alert" emails in Gmail inbox (no 7-day limit, paginated)
+    // 2. Also fetch recent 7-day receipts from other configured senders
     let messages = [];
 
     try {
-      const response =
-        await gmail.users.messages.list({
-          userId: 'me',
-          q: query,
-          maxResults: 50,
-        });
+      const [yesBankInboxMessages, recentMessages] = await Promise.all([
+        listAllMatchingMessageIds(gmail, YES_BANK_INBOX_QUERY, 500),
+        listAllMatchingMessageIds(gmail, recentReceiptsQuery, 100),
+      ]);
 
-      messages =
-        response.data.messages ||
-        [];
+      const seenIds = new Set();
+      for (const stub of [...yesBankInboxMessages, ...recentMessages]) {
+        if (stub?.id && !seenIds.has(stub.id)) {
+          seenIds.add(stub.id);
+          messages.push(stub);
+        }
+      }
     } catch (error) {
       console.error(
         '❌ Gmail API list error:',
@@ -184,10 +143,16 @@ const processGmailReceipts =
     if (
       messages.length === 0
     ) {
-      return;
+      return {
+        pendingImported: 0,
+        alreadySynced: 0,
+        expensesImported: 0,
+        scannedMessages: 0,
+        message: 'Inbox synced — no new YES BANK alerts or receipts found.',
+      };
     }
 
-    let defaultCategory;
+    let defaultCategory = null;
 
     try {
       defaultCategory =
@@ -195,12 +160,14 @@ const processGmailReceipts =
           userId
         );
     } catch (error) {
-      return console.error(
-        '❌ Failed to get default category:',
+      console.warn(
+        '⚠️ Could not resolve default category for auto-imports:',
         error.message
       );
     }
 
+    let pendingImported = 0;
+    let alreadySynced = 0;
     let importedCount = 0;
 
     for (
@@ -215,169 +182,62 @@ const processGmailReceipts =
           });
 
         const payload =
-          msgData.data.payload;
+          msgData.data.payload || {};
+        const headers = payload.headers || [];
+        const subject = getHeader(headers, 'Subject');
+        const sender = getHeader(headers, 'From');
+        const snippet = msgData.data.snippet || '';
+        const body = extractEmailBody(payload, snippet);
 
-        let subject = '';
-        let body = '';
-
-        const headers =
-          payload.headers;
-
-        headers.forEach(
-          (header) => {
-            if (
-              header.name ===
-              'Subject'
-            ) {
-              subject =
-                header.value;
-            }
-          }
-        );
-
-        if (payload.parts) {
-          for (
-            const part
-            of payload.parts
-          ) {
-            if (
-              part.mimeType ===
-              'text/plain'
-            ) {
-              body =
-                Buffer.from(
-                  part.body.data,
-                  'base64'
-                ).toString(
-                  'utf8'
-                );
-
-              break;
-            }
-          }
-        } else if (
-          payload.body &&
-          payload.body.data
-        ) {
-          body =
-            Buffer.from(
-              payload.body.data,
-              'base64'
-            ).toString('utf8');
-        }
-
-        if (
-          !body &&
-          payload.parts
-        ) {
-          for (
-            const part
-            of payload.parts
-          ) {
-            if (
-              part.mimeType ===
-              'text/html'
-            ) {
-              body =
-                Buffer.from(
-                  part.body.data,
-                  'base64'
-                )
-                  .toString(
-                    'utf8'
-                  )
-                  .replace(
-                    /<[^>]*>/g,
-                    ' '
-                  )
-                  .replace(
-                    /\s+/g,
-                    ' '
-                  )
-                  .trim();
-
-              break;
-            }
-          }
-        }
-
-        const sender =
-          headers.find(
-            (header) =>
-              header.name ===
-              'From'
-          )?.value || '';
-
-        if (
-          sender.includes(
-            'YES BANK'
-          ) ||
-          sender.includes(
-            'yesbank'
-          ) ||
-          sender.includes(
-            'syes.bank.in'
-          )
-        ) {
+        if (isYesBankTransactionAlert({ subject, sender })) {
           const parsed =
             parseYesBankEmail(
               subject,
-              body
+              body,
+              snippet
             );
 
-          if (
-            parsed.amount &&
-            parsed.merchant
-          ) {
+          if (parsed.amount && parsed.amount > 0) {
             const existing =
               await prisma.pendingImport.findFirst({
                 where: {
                   userId,
-
-                  sourceId:
-                    message.id,
-
-                  source:
-                    'GMAIL_YESBANK',
+                  sourceId: message.id,
+                  source: 'GMAIL_YESBANK',
                 },
               });
 
-            if (!existing) {
+            if (existing) {
+              alreadySynced += 1;
+            } else {
+              const resolvedMerchant = await resolveMerchantAlias(
+                userId,
+                parsed.merchant || 'YES BANK Transaction'
+              );
+              const internalDate = msgData.data.internalDate
+                ? new Date(parseInt(msgData.data.internalDate, 10))
+                : new Date();
+
               await prisma.pendingImport.create({
                 data: {
                   userId,
-
-                  amount:
-                    parsed.amount,
-
-                  date:
-                    new Date(
-                      parseInt(
-                        msgData
-                          .data
-                          .internalDate
-                      )
-                    ),
-
-                  merchant:
-                    parsed.merchant,
-
-                  note:
-                    subject,
-
-                  source:
-                    'GMAIL_YESBANK',
-
-                  sourceId:
-                    message.id,
-
-                  status:
-                    'pending',
+                  amount: parsed.amount,
+                  date: parsed.transactionDate || internalDate,
+                  merchant: resolvedMerchant || parsed.merchant || 'YES BANK Transaction',
+                  note: parsed.note || subject,
+                  source: 'GMAIL_YESBANK',
+                  sourceId: message.id,
+                  status: 'pending',
                 },
               });
+              pendingImported += 1;
             }
           }
 
+          continue;
+        }
+
+        if (!defaultCategory) {
           continue;
         }
 
@@ -573,8 +433,33 @@ const processGmailReceipts =
     }
 
     console.log(
-      `📊 Imported ${importedCount} new expenses.`
+      `📊 Sync summary — pending: ${pendingImported} new (${alreadySynced} already synced), direct expenses: ${importedCount}.`
     );
+
+    let summaryMessage;
+    if (pendingImported > 0) {
+      summaryMessage = `Imported ${pendingImported} YES BANK alert${
+        pendingImported === 1 ? '' : 's'
+      } to Pending${alreadySynced > 0 ? ` (${alreadySynced} already synced)` : ''}.`;
+    } else if (importedCount > 0) {
+      summaryMessage = `Imported ${importedCount} new receipt expense${
+        importedCount === 1 ? '' : 's'
+      }.`;
+    } else if (alreadySynced > 0) {
+      summaryMessage = `Inbox up to date — ${alreadySynced} YES BANK alert${
+        alreadySynced === 1 ? '' : 's'
+      } already synced.`;
+    } else {
+      summaryMessage = 'Inbox synced — no new YES BANK alerts or receipts found.';
+    }
+
+    return {
+      pendingImported,
+      alreadySynced,
+      expensesImported: importedCount,
+      scannedMessages: messages.length,
+      message: summaryMessage,
+    };
   };
 
 app.get(
@@ -750,13 +635,17 @@ app.post(
   authenticateToken,
   async (req, res) => {
     try {
-      await processGmailReceipts(
+      const summary = await processGmailReceipts(
         req.user.id
       );
 
       res.json({
         message:
-          'Gmail sync completed successfully!',
+          summary?.message || 'Gmail sync completed successfully!',
+        pendingImported: summary?.pendingImported || 0,
+        alreadySynced: summary?.alreadySynced || 0,
+        expensesImported: summary?.expensesImported || 0,
+        scannedMessages: summary?.scannedMessages || 0,
       });
     } catch (error) {
       console.error(
@@ -764,9 +653,12 @@ app.post(
         error
       );
 
-      res.status(500).json({
+      const status = error.statusCode || 500;
+      res.status(status).json({
         error:
-          'Sync failed. Check logs for details.',
+          error.statusCode
+            ? error.message
+            : 'Sync failed. Check logs for details.',
       });
     }
   }
