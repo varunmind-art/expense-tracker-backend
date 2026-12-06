@@ -772,31 +772,39 @@ const prepaymentSavings = ({
     ...anchorOption,
   });
 
+  const currentMonthlyInterestPaise = Math.max(0, Math.round(toPaise(balance) * monthlyRate(rate)));
+  const minimumAmortizingEmi =
+    balance > 0 ? fromPaise(Math.ceil((currentMonthlyInterestPaise + 100) / 100) * 100) : 0;
+
+  const baselineCloses = Boolean(baseline.closesToZero || balance <= 0);
+  const baselinePayoff = baselineCloses ? (lastScheduleDate(baseline) || start) : null;
+  const baselineSummary = {
+    totalInterest: baselineCloses ? baseline.totalInterest : null,
+    months: baselineCloses ? baseline.periods : null,
+    payoffDate: baselinePayoff,
+    amortizes: baseline.amortizes,
+    closesToZero: baselineCloses,
+  };
+
   if (extra <= 0 && recurring <= 0) {
     return {
-      baseline: {
-        totalInterest: baseline.totalInterest,
-        months: baseline.periods,
-        payoffDate: lastScheduleDate(baseline) || start,
-      },
-      scenario: {
-        totalInterest: baseline.totalInterest,
-        months: baseline.periods,
-        payoffDate: lastScheduleDate(baseline) || start,
-      },
-      interestSaved: 0,
-      monthsSaved: 0,
-      newPayoffDate: lastScheduleDate(baseline) || start,
+      baseline: baselineSummary,
+      scenario: { ...baselineSummary },
+      interestSaved: baselineCloses ? 0 : null,
+      monthsSaved: baselineCloses ? 0 : null,
+      newPayoffDate: baselinePayoff,
       principalReducedImmediately: 0,
       emiAfter: num(emi),
       keepEmi: true,
-      closesToZero: baseline.closesToZero,
+      closesToZero: baselineCloses,
       amortizes: baseline.amortizes,
+      monthlyInterest: fromPaise(currentMonthlyInterestPaise),
+      minimumAmortizingEmi,
     };
   }
 
   const reducedStart = clampToZero(balance - extra);
-  const baselineMonths = baseline.periods;
+  const baselineMonths = baselineCloses ? baseline.periods : 0;
 
   // "Reduce the EMI" keeps the original remaining tenure and lowers the
   // instalment; "reduce the tenure" keeps the EMI (the default).
@@ -817,31 +825,39 @@ const prepaymentSavings = ({
     ...anchorOption,
   });
 
-  const scenarioPayoff = lastScheduleDate(scenario) || start;
-  const baselinePayoff = lastScheduleDate(baseline) || start;
+  const scenarioMonthlyInterestPaise = Math.max(
+    0,
+    Math.round(toPaise(reducedStart) * monthlyRate(rate))
+  );
+  const scenarioMinAmortizingEmi =
+    reducedStart > 0 ? fromPaise(Math.ceil((scenarioMonthlyInterestPaise + 100) / 100) * 100) : 0;
+
+  const scenarioCloses = Boolean(scenario.closesToZero || reducedStart <= 0);
+  const scenarioPayoff = scenarioCloses ? (lastScheduleDate(scenario) || start) : null;
+  const bothClose = baselineCloses && scenarioCloses;
 
   return {
-    baseline: {
-      totalInterest: baseline.totalInterest,
-      months: baseline.periods,
-      payoffDate: baselinePayoff,
-    },
+    baseline: baselineSummary,
     scenario: {
-      totalInterest: scenario.totalInterest,
-      months: scenario.periods,
+      totalInterest: scenarioCloses ? scenario.totalInterest : null,
+      months: scenarioCloses ? scenario.periods : null,
       payoffDate: scenarioPayoff,
+      amortizes: scenarioCloses ? true : scenario.amortizes,
+      closesToZero: scenarioCloses,
     },
-    interestSaved: fromPaise(
-      Math.max(0, toPaise(baseline.totalInterest) - toPaise(scenario.totalInterest))
-    ),
-    monthsSaved: Math.max(0, baseline.periods - scenario.periods),
+    interestSaved: bothClose
+      ? fromPaise(Math.max(0, toPaise(baseline.totalInterest) - toPaise(scenario.totalInterest)))
+      : null,
+    monthsSaved: bothClose ? Math.max(0, baseline.periods - scenario.periods) : null,
     newPayoffDate: scenarioPayoff,
     // A prepayment larger than the balance can only clear it, never overpay it.
     principalReducedImmediately: Math.min(extra, Math.max(0, balance)),
     emiAfter: scenarioEmi,
     keepEmi,
-    closesToZero: scenario.closesToZero,
-    amortizes: scenario.amortizes,
+    closesToZero: scenarioCloses,
+    amortizes: scenarioCloses ? true : scenario.amortizes,
+    monthlyInterest: fromPaise(scenarioMonthlyInterestPaise),
+    minimumAmortizingEmi: scenarioMinAmortizingEmi,
   };
 };
 

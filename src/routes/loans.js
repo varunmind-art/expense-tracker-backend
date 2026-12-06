@@ -1054,12 +1054,39 @@ app.get(
   }
 );
 
+const nextUpcomingDueDate = (candidateDate, emiDay, now = new Date()) => {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (candidateDate) {
+    const parsed = new Date(candidateDate);
+    if (!Number.isNaN(parsed.getTime()) && parsed.getTime() >= today.getTime()) {
+      return parsed;
+    }
+  }
+  const day = Number.isInteger(Number(emiDay)) && Number(emiDay) >= 1 && Number(emiDay) <= 31
+    ? Number(emiDay)
+    : today.getDate();
+  const lastDayThisMonth = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate();
+  const thisMonthCandidate = new Date(
+    today.getFullYear(),
+    today.getMonth(),
+    Math.min(day, lastDayThisMonth)
+  );
+  if (thisMonthCandidate.getTime() >= today.getTime()) {
+    return thisMonthCandidate;
+  }
+  const nextMonth = today.getMonth() + 1;
+  const nextYear = today.getFullYear() + Math.floor(nextMonth / 12);
+  const nextMonthIdx = nextMonth % 12;
+  const lastDayNextMonth = new Date(nextYear, nextMonthIdx + 1, 0).getDate();
+  return new Date(nextYear, nextMonthIdx, Math.min(day, lastDayNextMonth));
+};
+
 app.post(
   '/api/loans/:id/simulate',
   authenticateToken,
   async (req, res) => {
     try {
-      const context = await loadLoanContext(req.user.id, req.params.id);
+      const context = await loadLoanLedgerContext(req.user.id, req.params.id);
       if (!context) return loanNotFound(res);
 
       const { loan, payments } = context;
@@ -1067,7 +1094,20 @@ app.post(
       const rate = Number(loan.interestRate ?? 0);
       const emi = Number(loan.emiAmount ?? 0);
       const summary = summarizeLoan(loan, payments);
-      const outstanding = summary.outstandingPrincipal;
+      const ledgerSummary = summarizeLoanLedger(loan, {
+        payments,
+        disbursements: context.disbursements,
+        interestPostings: context.interestPostings,
+        emiSchedules: context.emiSchedules,
+      });
+
+      const usingBankBalance =
+        ledgerSummary.outstandingPrincipal === null &&
+        ledgerSummary.bankBalance !== null &&
+        ledgerSummary.bankBalance !== undefined;
+      const outstanding = usingBankBalance
+        ? Number(ledgerSummary.bankBalance)
+        : Number(ledgerSummary.outstandingPrincipal ?? summary.outstandingPrincipal);
 
       const extraAmount = num(body.extraAmount);
       const monthlyExtra = num(body.monthlyExtra);
@@ -1086,6 +1126,22 @@ app.post(
         });
       }
 
+      // Preserve the contractual timeline when the loan amortizes normally;
+      // for construction/ledger loans or non-amortizing loans where the legacy
+      // schedule stopped in the past, anchor from the next upcoming due date.
+      const hasContractualProjection =
+        !usingBankBalance &&
+        !ledgerSummary.projectionUnavailable &&
+        summary.remainingMonths !== null &&
+        summary.nextDueDate;
+
+      const anchorDate = hasContractualProjection
+        ? summary.nextDueDate
+        : nextUpcomingDueDate(
+            ledgerSummary.nextScheduledDueDate || summary.nextDueDate,
+            loan.emiDay || summary.dueDay
+          );
+
       // Decision B: the default scenario keeps the EMI and shortens the tenure.
       const prepayment = prepaymentSavings({
         principal: Number(loan.originalPrincipal),
@@ -1096,11 +1152,9 @@ app.post(
         extraAmount,
         monthlyExtra,
         keepEmi,
-        // Anchored on the loan's own next unpaid due date so the simulator's
-        // "current" payoff date is the same date the dashboard shows.
-        fromDate: summary.nextDueDate,
-        firstDueDate: summary.nextDueDate,
-        periods: summary.remainingMonths,
+        fromDate: anchorDate,
+        firstDueDate: anchorDate,
+        periods: hasContractualProjection ? summary.remainingMonths : null,
       });
 
       let rateChange = null;
@@ -1135,6 +1189,11 @@ app.post(
       res.json({
         loan: serializeLoan(loan),
         summary,
+        simulationBasis: {
+          balance: outstanding,
+          source: usingBankBalance ? 'bankBalance' : 'outstandingPrincipal',
+          anchorDate,
+        },
         input: { extraAmount, monthlyExtra, keepEmi, newRate: body.newRate ?? null },
         prepayment,
         rateChange,
