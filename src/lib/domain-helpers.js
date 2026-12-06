@@ -1,5 +1,7 @@
 'use strict';
 
+const { DEFAULT_PAYMENT_MODES, slugifyPaymentModeCode } = require('./paymentModes');
+
 /**
  * Shared Prisma-backed domain helpers and payment-mode normalization.
  */
@@ -297,6 +299,109 @@ const normalisePaymentMode = (value) => {
   return { ok: true, value: mapped };
 };
 
+let paymentModeTableReady = false;
+
+/**
+ * Idempotent runtime safeguard so deployments that don't run `prisma migrate deploy`
+ * automatically still have the PaymentMode table available immediately.
+ */
+const ensurePaymentModeTable = async () => {
+  if (paymentModeTableReady || !prisma || typeof prisma.$executeRawUnsafe !== 'function') {
+    return;
+  }
+  try {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS "PaymentMode" (
+        "id" TEXT NOT NULL,
+        "code" TEXT NOT NULL,
+        "label" TEXT NOT NULL,
+        "icon" TEXT NOT NULL DEFAULT '💳',
+        "color" TEXT NOT NULL DEFAULT '#38bdf8',
+        "isDigital" BOOLEAN NOT NULL DEFAULT true,
+        "isDefault" BOOLEAN NOT NULL DEFAULT false,
+        "sortOrder" INTEGER NOT NULL DEFAULT 0,
+        "userId" TEXT NOT NULL,
+        "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT "PaymentMode_pkey" PRIMARY KEY ("id")
+      );
+    `);
+    await prisma.$executeRawUnsafe(
+      `CREATE UNIQUE INDEX IF NOT EXISTS "PaymentMode_userId_code_key" ON "PaymentMode"("userId", "code");`
+    );
+    await prisma.$executeRawUnsafe(
+      `CREATE INDEX IF NOT EXISTS "PaymentMode_userId_sortOrder_idx" ON "PaymentMode"("userId", "sortOrder");`
+    );
+    paymentModeTableReady = true;
+  } catch (err) {
+    console.warn('ensurePaymentModeTable warning:', err.message);
+  }
+};
+
+const ensurePaymentModesSeeded = async (userId) => {
+  if (!prisma?.paymentMode) return [];
+  await ensurePaymentModeTable();
+  const existing = await prisma.paymentMode.findMany({
+    where: { userId },
+    orderBy: [{ sortOrder: 'asc' }, { label: 'asc' }],
+  });
+  if (existing.length > 0) return existing;
+
+  await prisma.paymentMode.createMany({
+    data: DEFAULT_PAYMENT_MODES.map((m) => ({
+      code: m.code,
+      label: m.label,
+      icon: m.icon,
+      color: m.color,
+      isDigital: m.isDigital,
+      isDefault: m.isDefault,
+      sortOrder: m.sortOrder,
+      userId,
+    })),
+    skipDuplicates: true,
+  });
+
+  return prisma.paymentMode.findMany({
+    where: { userId },
+    orderBy: [{ sortOrder: 'asc' }, { label: 'asc' }],
+  });
+};
+
+/**
+ * Resolve a submitted paymentChannel against both standard built-in codes/aliases
+ * AND the authenticated user's custom PaymentMode rows.
+ */
+const resolvePaymentMode = async (userId, value) => {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false, error: 'Payment mode must be a string.' };
+  const trimmed = value.trim();
+  if (trimmed === '') return { ok: true, value: null };
+
+  const builtin = normalisePaymentMode(trimmed);
+  if (builtin.ok) return builtin;
+
+  if (prisma?.paymentMode && userId) {
+    try {
+      await ensurePaymentModeTable();
+      const slug = slugifyPaymentModeCode(trimmed);
+      const modes = await prisma.paymentMode.findMany({
+        where: { userId },
+        select: { code: true, label: true },
+      });
+      const matched = modes.find(
+        (m) =>
+          m.code.toUpperCase() === trimmed.toUpperCase() ||
+          (slug && m.code.toUpperCase() === slug) ||
+          m.label.toLowerCase() === trimmed.toLowerCase()
+      );
+      if (matched) return { ok: true, value: matched.code };
+    } catch {
+      // Fall through to validation error if DB lookup fails
+    }
+  }
+
+  return { ok: false, error: 'Invalid payment mode.' };
+};
+
 
   return {
     DEFAULT_CATEGORIES,
@@ -311,6 +416,9 @@ const normalisePaymentMode = (value) => {
     PAYMENT_MODES,
     PAYMENT_MODE_ALIASES,
     normalisePaymentMode,
+    ensurePaymentModeTable,
+    ensurePaymentModesSeeded,
+    resolvePaymentMode,
   };
 };
 

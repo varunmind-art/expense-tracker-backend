@@ -26,6 +26,7 @@ const { registerCategoryRoutes } = require('./routes/categories');
 const { registerRecurringRoutes } = require('./routes/recurring');
 const { registerGmailRoutes } = require('./routes/gmail');
 const { registerLoanRoutes } = require('./routes/loans');
+const { registerPaymentModeRoutes } = require('./routes/paymentModes');
 
 const prisma = new PrismaClient();
 const app = express();
@@ -71,6 +72,7 @@ registerCategoryRoutes(app, deps);
 const { processRecurringExpenses } = registerRecurringRoutes(app, deps);
 registerGmailRoutes(app, deps);
 registerLoanRoutes(app, deps);
+registerPaymentModeRoutes(app, deps);
 
 // Liveness & readiness probes
 app.get('/ping', (_req, res) =>

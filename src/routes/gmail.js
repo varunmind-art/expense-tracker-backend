@@ -18,7 +18,7 @@ const registerGmailRoutes = (app, { prisma, authenticateToken, helpers }) => {
     upsertManagedMerchant,
     getOwnedAccount,
     findOwnedCategory,
-    normalisePaymentMode,
+    resolvePaymentMode,
   } = helpers;
 
 // ==========================================
@@ -940,7 +940,7 @@ app.post(
           });
       }
 
-      const modeCheck = normalisePaymentMode(paymentChannel);
+      const modeCheck = await resolvePaymentMode(req.user.id, paymentChannel);
       if (!modeCheck.ok) {
         return res.status(400).json({ error: modeCheck.error });
       }

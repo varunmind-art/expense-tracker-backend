@@ -28,6 +28,7 @@ model User {
   loans            Loan[]
   cardStatements   CardStatement[]
   accountTransfers AccountTransfer[]
+  paymentModes     PaymentMode[]
 }
 
 model Category {
@@ -156,6 +157,23 @@ model Merchant {
   createdAt DateTime @default(now())
 
   @@unique([userId, name])
+}
+
+model PaymentMode {
+  id        String   @id @default(cuid())
+  code      String
+  label     String
+  icon      String   @default("💳")
+  color     String   @default("#38bdf8")
+  isDigital Boolean  @default(true)
+  isDefault Boolean  @default(false)
+  sortOrder Int      @default(0)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, code])
+  @@index([userId, sortOrder])
 }
 
 model Account {
