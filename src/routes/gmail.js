@@ -36,9 +36,10 @@ const registerGmailRoutes = (app, { prisma, authenticateToken, helpers }) => {
 // Per-request OAuth2 client factory lives in src/lib/security.js so concurrent
 // Gmail requests never share or overwrite credentials on a singleton client.
 
-const createSyncError = (message, statusCode = 500) => {
+const createSyncError = (message, statusCode = 500, code = undefined) => {
   const err = new Error(message);
   err.statusCode = statusCode;
+  if (code) err.code = code;
   return err;
 };
 
@@ -84,9 +85,12 @@ const processGmailReceipts =
         '❌ Failed to refresh Gmail access token:',
         error.message
       );
+      // Use 422 (never 401) so the frontend's app-session 401 interceptor
+      // does not log the user out when upstream Google OAuth needs re-linking.
       throw createSyncError(
-        'Gmail authorization expired or was revoked. Please disconnect and reconnect Gmail in Settings.',
-        401
+        'Gmail authorization expired or was revoked. Please click Disconnect and Connect Gmail again in Settings.',
+        422,
+        'GMAIL_REAUTH_REQUIRED'
       );
     }
 
@@ -136,6 +140,15 @@ const processGmailReceipts =
         '❌ Gmail API list error:',
         error.message
       );
+
+      const upstreamStatus = error?.code || error?.response?.status;
+      if (upstreamStatus === 401 || /invalid_grant|invalid credentials/i.test(String(error?.message || ''))) {
+        throw createSyncError(
+          'Gmail authorization expired or was revoked. Please click Disconnect and Connect Gmail again in Settings.',
+          422,
+          'GMAIL_REAUTH_REQUIRED'
+        );
+      }
 
       throw error;
     }
@@ -653,12 +666,16 @@ app.post(
         error
       );
 
-      const status = error.statusCode || 500;
+      // Never forward 401 from upstream Google OAuth errors, as 401 is reserved
+      // for the app's own JWT authentication middleware.
+      const status =
+        error.statusCode && error.statusCode !== 401 ? error.statusCode : 500;
       res.status(status).json({
         error:
           error.statusCode
             ? error.message
             : 'Sync failed. Check logs for details.',
+        ...(error.code ? { code: error.code } : {}),
       });
     }
   }
