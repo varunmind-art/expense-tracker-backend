@@ -154,3 +154,14 @@ test('listAllMatchingMessageIds paginates across nextPageToken up to maxTotal', 
   const capped = await listAllMatchingMessageIds(mockGmail, YES_BANK_INBOX_QUERY, 3);
   assert.equal(capped.length, 3);
 });
+
+test('wiring: gmail sync uses 422 GMAIL_REAUTH_REQUIRED instead of 401 so frontend session is preserved', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(
+    path.resolve(__dirname, '../../src/routes/gmail.js'),
+    'utf8'
+  );
+  assert.ok(src.includes('GMAIL_REAUTH_REQUIRED'));
+  assert.equal(/createSyncError\([^)]*,\s*401\b/.test(src), false);
+});
