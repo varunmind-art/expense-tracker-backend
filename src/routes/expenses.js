@@ -16,7 +16,7 @@ const registerExpenseRoutes = (app, { prisma, authenticateToken, helpers }) => {
     upsertManagedMerchant,
     getOwnedAccount,
     findOwnedCategory,
-    normalisePaymentMode,
+    resolvePaymentMode,
   } = helpers;
 
 // ==========================================
@@ -209,7 +209,7 @@ app.post(
       const normSource = rawSource === '' ? null : rawSource.toUpperCase();
       const normExternalRef = rawRef === '' ? null : rawRef;
 
-      const mode = normalisePaymentMode(paymentChannel);
+      const mode = await resolvePaymentMode(req.user.id, paymentChannel);
       if (!mode.ok) {
         return res.status(400).json({ error: mode.error });
       }
@@ -379,7 +379,7 @@ app.put(
         }
       }
 
-      const updateMode = normalisePaymentMode(paymentChannel);
+      const updateMode = await resolvePaymentMode(req.user.id, paymentChannel);
       if (!updateMode.ok) {
         return res.status(400).json({ error: updateMode.error });
       }
