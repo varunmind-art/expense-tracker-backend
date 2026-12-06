@@ -1592,3 +1592,47 @@ const MOTIAZ_PAYMENTS_FIXTURE = [
   { id: 'p1', date: new Date(2026, 6, 5), principalAmount: 0, interestAmount: 0, extraPrincipal: 5000 },
   { id: 'e3', date: new Date(2026, 7, 5), principalAmount: 100, interestAmount: 200, extraPrincipal: 0 },
 ];
+
+test('REGRESSION: non-amortizing prepayment simulation never reports a fake 1-month past payoff', () => {
+  const anchor = new Date(2026, 11, 10); // 10 Dec 2026
+  // Balance 44,91,590 @ 7.75% -> monthly interest ~29,008.19 > EMI 27,801
+  const nonAmortizing = prepaymentSavings({
+    principal: 4491590,
+    currentBalance: 4491590,
+    annualRatePercent: 7.75,
+    emi: 27801,
+    extraAmount: 100000,
+    monthlyExtra: 0,
+    fromDate: anchor,
+    firstDueDate: anchor,
+  });
+
+  assert.equal(nonAmortizing.baseline.amortizes, false);
+  assert.equal(nonAmortizing.baseline.months, null);
+  assert.equal(nonAmortizing.baseline.payoffDate, null);
+  assert.equal(nonAmortizing.scenario.amortizes, false);
+  assert.equal(nonAmortizing.scenario.months, null);
+  assert.equal(nonAmortizing.newPayoffDate, null);
+  assert.equal(nonAmortizing.interestSaved, null);
+  assert.ok(nonAmortizing.monthlyInterest > 28000);
+  assert.ok(nonAmortizing.minimumAmortizingEmi > nonAmortizing.monthlyInterest);
+
+  // Adding enough monthlyExtra to comfortably exceed monthly interest makes the scenario amortize cleanly.
+  const amortizing = prepaymentSavings({
+    principal: 4491590,
+    currentBalance: 4491590,
+    annualRatePercent: 7.75,
+    emi: 27801,
+    extraAmount: 100000,
+    monthlyExtra: 20000,
+    fromDate: anchor,
+    firstDueDate: anchor,
+  });
+
+  assert.equal(amortizing.baseline.amortizes, false);
+  assert.equal(amortizing.scenario.amortizes, true);
+  assert.equal(amortizing.scenario.closesToZero, true);
+  assert.ok(amortizing.scenario.months > 12);
+  assert.ok(amortizing.newPayoffDate instanceof Date);
+  assert.ok(amortizing.newPayoffDate.getTime() > anchor.getTime());
+});
