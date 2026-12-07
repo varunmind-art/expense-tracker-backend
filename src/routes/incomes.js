@@ -3,6 +3,7 @@
 const {
   monthRange,
   monthRangeForInstant,
+  extractAvailableMonths,
   rangeFromQueryParams,
 } = require('../lib/dateRange');
 const { parsePositiveAmount, parseOptionalDate } = require('../lib/security');
@@ -251,6 +252,37 @@ app.delete(
 // ==========================================
 // 7. DASHBOARD SUMMARY
 // ==========================================
+
+app.get(
+  '/api/dashboard/months',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const [expenseDates, incomeDates] = await Promise.all([
+        prisma.expense.findMany({
+          where: { userId: req.user.id },
+          select: { date: true },
+        }),
+        prisma.income.findMany({
+          where: { userId: req.user.id },
+          select: { date: true },
+        }),
+      ]);
+
+      const months = extractAvailableMonths([
+        ...expenseDates.map((r) => r.date),
+        ...incomeDates.map((r) => r.date),
+      ]);
+
+      res.json({ months });
+    } catch (error) {
+      console.error('Dashboard months error:', error);
+      res.status(500).json({
+        error: 'Failed to fetch available dashboard months.',
+      });
+    }
+  }
+);
 
 app.get(
   '/api/dashboard/summary',
