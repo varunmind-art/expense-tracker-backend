@@ -292,6 +292,23 @@ const rangeFromQueryParams = (params, offsetMinutes = APP_UTC_OFFSET_MINUTES) =>
   return { ok: true, dateFilter };
 };
 
+/**
+ * Collect distinct application-local "YYYY-MM" month labels from an iterable of
+ * Date/timestamp values, sorted newest-first.
+ */
+const extractAvailableMonths = (dates = [], offsetMinutes = APP_UTC_OFFSET_MINUTES) => {
+  if (!Array.isArray(dates)) return [];
+  const unique = new Set();
+  for (const raw of dates) {
+    if (!raw) continue;
+    const instant = raw instanceof Date ? raw : new Date(raw);
+    if (Number.isNaN(instant.getTime())) continue;
+    const range = monthRangeForInstant(instant, offsetMinutes);
+    if (range?.label) unique.add(range.label);
+  }
+  return [...unique].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+};
+
 module.exports = {
   APP_UTC_OFFSET_MINUTES,
   parseMonth,
@@ -301,6 +318,7 @@ module.exports = {
   appLocalDateString,
   monthRange,
   monthRangeForInstant,
+  extractAvailableMonths,
   weekRange,
   customRange,
   previousMonthLabel,
