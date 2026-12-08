@@ -18,7 +18,7 @@ const {
   listAllMatchingMessageIds,
 } = require('../lib/gmailParser');
 
-const registerGmailRoutes = (app, { prisma, authenticateToken, helpers }) => {
+const registerGmailRoutes = (app, { prisma, authenticateToken, helpers, categorization }) => {
   const {
     getUserDefaultCategory,
     normaliseMerchant,
@@ -230,6 +230,14 @@ const processGmailReceipts =
               const internalDate = msgData.data.internalDate
                 ? new Date(parseInt(msgData.data.internalDate, 10))
                 : new Date();
+              const suggestion = categorization
+                ? await categorization.suggestForTransaction(userId, {
+                    merchant: resolvedMerchant,
+                    rawMerchant: parsed.rawMerchant || parsed.merchant,
+                    note: parsed.note || subject,
+                    amount: parsed.amount,
+                  })
+                : null;
 
               await prisma.pendingImport.create({
                 data: {
@@ -238,11 +246,15 @@ const processGmailReceipts =
                   date: parsed.transactionDate || internalDate,
                   merchant: resolvedMerchant || parsed.merchant || 'YES BANK Transaction',
                   note: parsed.note || subject,
+                  categoryId: suggestion?.categoryId || null,
                   source: 'GMAIL_YESBANK',
                   sourceId: message.id,
                   status: 'pending',
                 },
               });
+              if (suggestion?.ruleId && categorization) {
+                await categorization.recordRuleMatch(suggestion.ruleId);
+              }
               pendingImported += 1;
             }
           }
@@ -402,6 +414,15 @@ const processGmailReceipts =
             merchantName
           );
 
+        const suggestion = categorization
+          ? await categorization.suggestForTransaction(userId, {
+              merchant: resolvedMerchant,
+              rawMerchant: merchantName,
+              note: subject,
+              amount,
+            })
+          : null;
+
         await prisma.expense.create({
           data: {
             amount,
@@ -422,14 +443,19 @@ const processGmailReceipts =
               resolvedMerchant,
 
             isRecurring: false,
-            type: 'EXPENSE',
+            type: suggestion?.entryType === 'SAVINGS' ? 'SAVINGS' : 'EXPENSE',
+            paymentChannel: suggestion?.paymentChannel || null,
 
             userId,
 
             categoryId:
-              defaultCategory.id,
+              suggestion?.categoryId || defaultCategory.id,
           },
         });
+
+        if (suggestion?.ruleId && categorization) {
+          await categorization.recordRuleMatch(suggestion.ruleId);
+        }
 
         await upsertManagedMerchant(
           userId,
@@ -757,10 +783,23 @@ app.put(
     }
 
     try {
+      const existing = await prisma.pendingImport.findFirst({
+        where: {
+          id: req.params.id,
+          userId: req.user.id,
+        },
+      });
+
+      if (!existing) {
+        return res.status(404).json({
+          error: 'Pending import not found.',
+        });
+      }
+
       const pending =
         await prisma.pendingImport.update({
           where: {
-            id: req.params.id,
+            id: existing.id,
             userId: req.user.id,
           },
 
@@ -786,6 +825,20 @@ app.put(
             category: true,
           },
         });
+
+      if (
+        categorization &&
+        pending.merchant &&
+        ((categoryId !== undefined && pending.categoryId) ||
+          (merchant !== undefined && existing.merchant !== pending.merchant))
+      ) {
+        await categorization.learnFromCorrection(req.user.id, {
+          merchant: pending.merchant,
+          previousMerchant: existing.merchant,
+          categoryId: pending.categoryId || undefined,
+          onlyIfUnset: false,
+        });
+      }
 
       res.json(pending);
     } catch (error) {
@@ -892,16 +945,35 @@ app.post(
           return { status: 409, error: 'Pending import was already confirmed.' };
         }
 
+        const resolvedMerchant = pending.merchant
+          ? await resolveMerchantAlias(req.user.id, pending.merchant, tx)
+          : null;
+
         let finalCategoryId = categoryId || pending.categoryId;
+        let suggestion = null;
+
+        if ((!finalCategoryId || !modeCheck.value) && categorization) {
+          suggestion = await categorization.suggestForTransaction(
+            req.user.id,
+            {
+              merchant: resolvedMerchant,
+              rawMerchant: pending.merchant,
+              note: pending.note,
+              amount: pending.amount,
+            },
+            tx
+          );
+          if (!finalCategoryId && suggestion?.categoryId) {
+            finalCategoryId = suggestion.categoryId;
+          }
+        }
 
         if (!finalCategoryId) {
           const fallback = await getUserDefaultCategory(req.user.id, tx);
           finalCategoryId = fallback.id;
         }
 
-        const resolvedMerchant = pending.merchant
-          ? await resolveMerchantAlias(req.user.id, pending.merchant, tx)
-          : null;
+        const finalPaymentChannel = modeCheck.value || suggestion?.paymentChannel || null;
 
         const expense = await tx.expense.create({
           data: {
@@ -912,14 +984,30 @@ app.post(
             categoryId: finalCategoryId,
             userId: req.user.id,
             accountId: accountId || null,
-            paymentChannel: modeCheck.value,
+            paymentChannel: finalPaymentChannel,
             isRecurring: false,
-            type: 'EXPENSE',
+            type: suggestion?.entryType === 'SAVINGS' ? 'SAVINGS' : 'EXPENSE',
           },
         });
 
+        if (suggestion?.ruleId && categorization) {
+          await categorization.recordRuleMatch(suggestion.ruleId, tx);
+        }
+
         if (resolvedMerchant) {
           await upsertManagedMerchant(req.user.id, resolvedMerchant, tx);
+          if (categorization) {
+            await categorization.learnFromCorrection(
+              req.user.id,
+              {
+                merchant: resolvedMerchant,
+                categoryId: finalCategoryId,
+                paymentChannel: finalPaymentChannel || undefined,
+                onlyIfUnset: false,
+              },
+              tx
+            );
+          }
         }
 
         return { status: 200, expense };

@@ -247,6 +247,28 @@ const getOwnedAccount = async (
 };
 
 /**
+ * Resolves a unique active owned Account matching `last4`.
+ * Returns null if zero or multiple active accounts share those 4 digits so an
+ * automated capture never links to an ambiguous account.
+ */
+const findOwnedAccountByLast4 = async (userId, last4) => {
+  if (!userId || !last4) {
+    return null;
+  }
+
+  const matches = await prisma.account.findMany({
+    where: {
+      userId,
+      last4,
+      isActive: true,
+    },
+    take: 2,
+  });
+
+  return matches.length === 1 ? matches[0] : null;
+};
+
+/**
  * P0-8: the Prisma-backed lookup behind authorizeCategory. It MUST filter by
  * userId; the helper is what enforces the decision, this is only the query.
  */
@@ -412,6 +434,7 @@ const resolvePaymentMode = async (userId, value) => {
     upsertManagedMerchant,
     VALID_ACCOUNT_TYPES,
     getOwnedAccount,
+    findOwnedAccountByLast4,
     findOwnedCategory,
     PAYMENT_MODES,
     PAYMENT_MODE_ALIASES,

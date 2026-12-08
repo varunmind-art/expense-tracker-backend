@@ -27,7 +27,7 @@ const ENV_PROD = path.join(BACKEND_ROOT, '.env');
 const EXPECTED_DEV_DIRECT_HOST =
   'ep-snowy-base-b3c21vk0.c-4.ap-southeast-1.aws.neon.tech';
 
-const REQUIRED_BRANCH = 'p0-hardening';
+const DISALLOWED_BRANCHES = new Set(['main', 'master', 'HEAD']);
 
 const hostOf = (url) =>
   String(url || '')
@@ -96,10 +96,10 @@ const runPreflight = () => {
   };
 
   const branch = currentBranch();
-  if (branch !== REQUIRED_BRANCH) {
-    fail(`branch is "${branch}", expected "${REQUIRED_BRANCH}"`);
+  if (!branch || DISALLOWED_BRANCHES.has(branch)) {
+    fail(`branch "${branch || 'unknown'}" is not permitted for dev DB runs; switch to a non-main branch`);
   }
-  checks.push(`branch is ${REQUIRED_BRANCH}`);
+  checks.push(`branch "${branch}" is a non-main development branch`);
 
   const dev = parseEnvFile(ENV_DEV);
   if (!dev.DATABASE_URL || !dev.DIRECT_URL) {
@@ -155,7 +155,7 @@ const runPreflight = () => {
 
 module.exports = {
   EXPECTED_DEV_DIRECT_HOST,
-  REQUIRED_BRANCH,
+  DISALLOWED_BRANCHES,
   BACKEND_ROOT,
   hostOf,
   dbNameOf,

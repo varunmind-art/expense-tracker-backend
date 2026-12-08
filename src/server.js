@@ -14,6 +14,7 @@ const {
   createRateLimiter,
 } = require('./lib/security');
 const { createDomainHelpers } = require('./lib/domain-helpers');
+const { createCategorizationService } = require('./lib/categorization-service');
 const { createAuthenticateToken } = require('./middleware/authenticate');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 
@@ -27,6 +28,13 @@ const { registerRecurringRoutes } = require('./routes/recurring');
 const { registerGmailRoutes } = require('./routes/gmail');
 const { registerLoanRoutes } = require('./routes/loans');
 const { registerPaymentModeRoutes } = require('./routes/paymentModes');
+const { registerInsightsRoutes } = require('./routes/insights');
+const { registerCategorizationRoutes } = require('./routes/categorization');
+const { registerBillRoutes } = require('./routes/bills');
+const { registerSplitsAndWatchlistsRoutes } = require('./routes/splitsAndWatchlists');
+const { registerGoalRoutes } = require('./routes/goals');
+const { registerNetWorthRoutes } = require('./routes/netWorth');
+const { registerCopilotRoutes } = require('./routes/copilot');
 
 const prisma = new PrismaClient();
 const app = express();
@@ -53,6 +61,7 @@ const transporter = nodemailer.createTransport({
 
 const authenticateToken = createAuthenticateToken(prisma);
 const helpers = createDomainHelpers(prisma);
+const categorization = createCategorizationService(prisma, helpers);
 
 const deps = {
   prisma,
@@ -60,6 +69,7 @@ const deps = {
   authRateLimiter,
   transporter,
   helpers,
+  categorization,
 };
 
 // Mount modular domain routers
@@ -73,6 +83,13 @@ const { processRecurringExpenses } = registerRecurringRoutes(app, deps);
 registerGmailRoutes(app, deps);
 registerLoanRoutes(app, deps);
 registerPaymentModeRoutes(app, deps);
+registerInsightsRoutes(app, deps);
+registerCategorizationRoutes(app, deps);
+const { processUpcomingBillAlerts } = registerBillRoutes(app, deps);
+registerSplitsAndWatchlistsRoutes(app, deps);
+registerGoalRoutes(app, deps);
+registerNetWorthRoutes(app, deps);
+registerCopilotRoutes(app, deps);
 
 // Liveness & readiness probes
 app.get('/ping', (_req, res) =>
@@ -110,6 +127,7 @@ const SCHEDULERS_DISABLED = process.env.DISABLE_SCHEDULERS === 'true';
 
 if (!SCHEDULERS_DISABLED) {
   cron.schedule('30 18 * * *', processRecurringExpenses);
+  cron.schedule('30 3 * * *', processUpcomingBillAlerts);
   setTimeout(processRecurringExpenses, 10000);
 }
 
@@ -147,4 +165,5 @@ module.exports = {
   app,
   prisma,
   processRecurringExpenses,
+  processUpcomingBillAlerts,
 };

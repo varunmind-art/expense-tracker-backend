@@ -110,7 +110,7 @@ test('an injected clock is honoured', async () => {
 test('the default remains the module client, scoped to the scheduler body', () => {
   const body = schedulerBody();
   assert.match(body, /const db = options\.prisma \|\| prisma;/, 'default is the module client');
-  assert.match(body, /const today = options\.now \? new Date\(options\.now\) : new Date\(\);/, 'default clock preserved');
+  assert.match(body, /const today = startOfAppDay\(options\.now \? new Date\(options\.now\) : new Date\(\)\);/, 'default clock preserved');
   const globalCalls = body.match(/\bprisma\.[A-Za-z$]/g) || [];
   assert.deepEqual(globalCalls, [], `no global prisma.* call may remain: ${globalCalls.join(', ')}`);
   assert.match(body, /await db\.recurringRule\.findMany\(/, 'queries use the selected client');

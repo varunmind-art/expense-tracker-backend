@@ -1,5 +1,6 @@
 'use strict';
 
+const { authorizeCategory } = require('../lib/authorization');
 const { APP_UTC_OFFSET_MINUTES } = require('../lib/schedule');
 const {
   monthRange,
@@ -10,7 +11,7 @@ const {
 } = require('../lib/dateRange');
 
 const registerMerchantRoutes = (app, { prisma, authenticateToken, helpers }) => {
-  const { normaliseMerchant, resolveMerchantAlias } = helpers;
+  const { normaliseMerchant, resolveMerchantAlias, findOwnedCategory, resolvePaymentMode } = helpers;
 
 // ==========================================
 // 3. MERCHANTS
@@ -712,6 +713,11 @@ app.get(
           where: {
             userId: req.user.id,
           },
+          include: {
+            defaultCategory: {
+              select: { id: true, name: true, icon: true, color: true, type: true },
+            },
+          },
           orderBy: [
             {
               isActive: 'desc',
@@ -745,6 +751,8 @@ app.post(
       const {
         name,
         isActive,
+        defaultCategoryId,
+        defaultPaymentChannel,
       } = req.body;
 
       if (!name || !name.trim()) {
@@ -752,6 +760,26 @@ app.post(
           error:
             'Merchant name is required.',
         });
+      }
+
+      if (defaultCategoryId !== undefined && defaultCategoryId !== null && defaultCategoryId !== '') {
+        const categoryCheck = await authorizeCategory(
+          findOwnedCategory,
+          req.user.id,
+          defaultCategoryId
+        );
+        if (!categoryCheck.ok) {
+          return res.status(categoryCheck.status).json({ error: categoryCheck.error });
+        }
+      }
+
+      let resolvedChannel;
+      if (defaultPaymentChannel !== undefined) {
+        const modeCheck = await resolvePaymentMode(req.user.id, defaultPaymentChannel);
+        if (!modeCheck.ok) {
+          return res.status(400).json({ error: modeCheck.error });
+        }
+        resolvedChannel = modeCheck.value;
       }
 
       const merchant =
@@ -763,7 +791,18 @@ app.post(
                 .slice(0, 100),
             isActive:
               isActive !== false,
+            ...(defaultCategoryId !== undefined && {
+              defaultCategoryId: defaultCategoryId || null,
+            }),
+            ...(resolvedChannel !== undefined && {
+              defaultPaymentChannel: resolvedChannel,
+            }),
             userId: req.user.id,
+          },
+          include: {
+            defaultCategory: {
+              select: { id: true, name: true, icon: true, color: true, type: true },
+            },
           },
         });
 
@@ -799,6 +838,8 @@ app.put(
       const {
         name,
         isActive,
+        defaultCategoryId,
+        defaultPaymentChannel,
       } = req.body;
 
       const existing =
@@ -814,6 +855,26 @@ app.put(
           error:
             'Merchant not found.',
         });
+      }
+
+      if (defaultCategoryId !== undefined && defaultCategoryId !== null && defaultCategoryId !== '') {
+        const categoryCheck = await authorizeCategory(
+          findOwnedCategory,
+          req.user.id,
+          defaultCategoryId
+        );
+        if (!categoryCheck.ok) {
+          return res.status(categoryCheck.status).json({ error: categoryCheck.error });
+        }
+      }
+
+      let resolvedChannel;
+      if (defaultPaymentChannel !== undefined) {
+        const modeCheck = await resolvePaymentMode(req.user.id, defaultPaymentChannel);
+        if (!modeCheck.ok) {
+          return res.status(400).json({ error: modeCheck.error });
+        }
+        resolvedChannel = modeCheck.value;
       }
 
       const updated =
@@ -834,6 +895,19 @@ app.put(
               undefined && {
               isActive,
             }),
+
+            ...(defaultCategoryId !== undefined && {
+              defaultCategoryId: defaultCategoryId || null,
+            }),
+
+            ...(resolvedChannel !== undefined && {
+              defaultPaymentChannel: resolvedChannel,
+            }),
+          },
+          include: {
+            defaultCategory: {
+              select: { id: true, name: true, icon: true, color: true, type: true },
+            },
           },
         });
 
