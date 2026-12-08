@@ -4,6 +4,7 @@ const {
   isSupportedFrequency,
   computeNextExecution,
   listDuePeriods,
+  periodKey,
   startOfAppDay,
 } = require('../lib/schedule');
 const { authorizeCategory } = require('../lib/authorization');

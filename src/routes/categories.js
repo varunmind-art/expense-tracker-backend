@@ -6,6 +6,11 @@ const {
   parseOptionalDate,
   validateBudgetPeriod,
 } = require('../lib/security');
+const {
+  monthRange,
+  monthRangeForInstant,
+} = require('../lib/dateRange');
+const { computeRolloverBudgetSummaries } = require('../lib/budgetsAndGoals');
 
 const registerCategoryRoutes = (app, { prisma, authenticateToken, helpers }) => {
   const { findOwnedCategory } = helpers;
@@ -362,6 +367,59 @@ app.get(
   }
 );
 
+app.get(
+  '/api/budgets/summary',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const curRange = req.query.month
+        ? monthRange(String(req.query.month))
+        : monthRangeForInstant(new Date());
+      if (!curRange) {
+        return res.status(400).json({ error: 'month must be in YYYY-MM format.' });
+      }
+
+      // 1 second before current IST month start always lies inside the previous IST month
+      const prevRange = monthRangeForInstant(new Date(curRange.start.getTime() - 1000));
+
+      const [budgets, currentMonthExpenses, prevMonthExpenses] = await Promise.all([
+        prisma.budget.findMany({
+          where: { userId: req.user.id },
+          include: { category: true },
+        }),
+        prisma.expense.findMany({
+          where: {
+            userId: req.user.id,
+            type: 'EXPENSE',
+            date: { gte: curRange.start, lt: curRange.end },
+          },
+          include: { splits: true },
+        }),
+        prisma.expense.findMany({
+          where: {
+            userId: req.user.id,
+            type: 'EXPENSE',
+            date: { gte: prevRange.start, lt: prevRange.end },
+          },
+          include: { splits: true },
+        }),
+      ]);
+
+      const result = computeRolloverBudgetSummaries({
+        budgets,
+        currentMonthExpenses,
+        prevMonthExpenses,
+        month: curRange.label,
+      });
+
+      res.json(result);
+    } catch (error) {
+      console.error('Budget summary error:', error);
+      res.status(500).json({ error: 'Failed to compute budget summary.' });
+    }
+  }
+);
+
 app.post(
   '/api/budgets',
   authenticateToken,
@@ -372,6 +430,8 @@ app.post(
         period,
         startDate,
         categoryId,
+        rolloverEnabled,
+        rolloverBalance,
       } = req.body;
 
       // P0-8: the category must belong to the authenticated user. A foreign id
@@ -407,6 +467,15 @@ app.post(
         return res.status(400).json({ error: parsedStartDate.error });
       }
 
+      let parsedRolloverBalance = 0;
+      if (rolloverBalance !== undefined && rolloverBalance !== null && rolloverBalance !== '') {
+        const rb = Number(rolloverBalance);
+        if (!Number.isFinite(rb) || rb < 0) {
+          return res.status(400).json({ error: 'rolloverBalance must be a non-negative number.' });
+        }
+        parsedRolloverBalance = Number(rb.toFixed(2));
+      }
+
       const budget =
         await prisma.budget.create({
           data: {
@@ -415,6 +484,10 @@ app.post(
             period: parsedPeriod.value,
 
             startDate: parsedStartDate.value || new Date(),
+
+            rolloverEnabled: Boolean(rolloverEnabled),
+
+            rolloverBalance: parsedRolloverBalance,
 
             userId:
               req.user.id,
@@ -458,6 +531,8 @@ app.put(
         period,
         categoryId,
         startDate,
+        rolloverEnabled,
+        rolloverBalance,
       } = req.body;
 
       // P0-8: the category must belong to the authenticated user. A foreign id
@@ -509,6 +584,15 @@ app.put(
         return res.status(400).json({ error: parsedStartDate.error });
       }
 
+      let parsedRolloverBalance;
+      if (rolloverBalance !== undefined && rolloverBalance !== null && rolloverBalance !== '') {
+        const rb = Number(rolloverBalance);
+        if (!Number.isFinite(rb) || rb < 0) {
+          return res.status(400).json({ error: 'rolloverBalance must be a non-negative number.' });
+        }
+        parsedRolloverBalance = Number(rb.toFixed(2));
+      }
+
       const updated =
         await prisma.budget.update({
           where: {
@@ -529,6 +613,14 @@ app.put(
 
             ...(parsedStartDate.value !== undefined && {
               startDate: parsedStartDate.value,
+            }),
+
+            ...(rolloverEnabled !== undefined && {
+              rolloverEnabled: Boolean(rolloverEnabled),
+            }),
+
+            ...(parsedRolloverBalance !== undefined && {
+              rolloverBalance: parsedRolloverBalance,
             }),
           },
 

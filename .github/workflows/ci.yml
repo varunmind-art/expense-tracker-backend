@@ -42,4 +42,4 @@ jobs:
       - name: Verify timezone-invariant scheduling, security & modularization under TZ=UTC
         env:
           TZ: UTC
-        run: node --test test/p0/schedule-timezone.test.js test/p0/m1-data-safety.test.js test/p0/m2-security-validation.test.js test/p0/m4-crud-and-perf.test.js test/p0/m5-modularization.test.js
+        run: node --test test/p0/schedule-timezone.test.js test/p0/m1-data-safety.test.js test/p0/m2-security-validation.test.js test/p0/m4-crud-and-perf.test.js test/p0/m5-modularization.test.js test/p0/cashflow-insights.test.js test/p0/categorization-engine.test.js test/p0/bills-and-subscriptions.test.js test/p0/auto-capture-alignment.test.js test/p0/phase2-budgeting-and-goals.test.js test/p0/phase3-copilot-networth-quickentry.test.js

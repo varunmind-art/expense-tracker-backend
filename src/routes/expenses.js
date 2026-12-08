@@ -4,17 +4,24 @@ const { appLocalDateString, rangeFromQueryParams } = require('../lib/dateRange')
 const { buildExpenseCsv } = require('../lib/csv');
 const { authorizeCategory } = require('../lib/authorization');
 const {
+  extractCanonicalUpiRrnRef,
+  buildUpiRrnCrossSourceWhere,
+  normaliseAccountLast4,
+} = require('../lib/externalRef');
+const { parseQuickEntryText } = require('../lib/quickEntry');
+const {
   parsePositiveAmount,
   parseOptionalDate,
   validateEntryType,
 } = require('../lib/security');
 
-const registerExpenseRoutes = (app, { prisma, authenticateToken, helpers }) => {
+const registerExpenseRoutes = (app, { prisma, authenticateToken, helpers, categorization }) => {
   const {
     normaliseMerchant,
     resolveMerchantAlias,
     upsertManagedMerchant,
     getOwnedAccount,
+    findOwnedAccountByLast4,
     findOwnedCategory,
     resolvePaymentMode,
   } = helpers;
@@ -35,6 +42,8 @@ app.get(
         search,
         type,
         merchant,
+        tagId,
+        goalId,
       } = req.query;
 
       const where = {
@@ -92,6 +101,19 @@ app.get(
         where.merchant = merchant;
       }
 
+      if (goalId) {
+        where.goalId = goalId;
+      }
+
+      if (tagId) {
+        where.tags = {
+          some: {
+            tagId,
+            tag: { userId: req.user.id },
+          },
+        };
+      }
+
       if (search) {
         where.OR = [
           {
@@ -141,6 +163,16 @@ app.get(
           include: {
             category: true,
             account: true,
+            splits: {
+              include: { category: true },
+              orderBy: { createdAt: 'asc' },
+            },
+            tags: {
+              include: { tag: true },
+            },
+            goal: {
+              select: { id: true, name: true, icon: true, color: true },
+            },
           },
           orderBy: {
             date: 'desc',
@@ -178,9 +210,12 @@ app.post(
         isRecurring,
         type,
         accountId,
+        accountLast4,
         source,
         externalRef,
         paymentChannel,
+        goalId,
+        tagIds,
       } = req.body;
 
       // Idempotency: a client (the Android app) may supply an externalRef scoped
@@ -209,29 +244,16 @@ app.post(
       const normSource = rawSource === '' ? null : rawSource.toUpperCase();
       const normExternalRef = rawRef === '' ? null : rawRef;
 
+      const parsedLast4 = normaliseAccountLast4(accountLast4);
+      if (!parsedLast4.ok) {
+        return res.status(400).json({ error: parsedLast4.error });
+      }
+
       const mode = await resolvePaymentMode(req.user.id, paymentChannel);
       if (!mode.ok) {
         return res.status(400).json({ error: mode.error });
       }
       const normChannel = mode.value;
-
-      // P0-8: the category must belong to the authenticated user. A foreign id
-      // and a nonexistent one both yield the same 400, so the response cannot be
-      // used to probe for another user's categories.
-      const categoryCheck = await authorizeCategory(
-        findOwnedCategory,
-        req.user.id,
-        categoryId,
-        { requireValue: true }
-      );
-
-      if (!categoryCheck.ok) {
-        return res
-          .status(categoryCheck.status)
-          .json({
-            error: categoryCheck.error,
-          });
-      }
 
       const rawMerchant =
         normaliseMerchant(merchant);
@@ -243,6 +265,7 @@ app.post(
           )
         : null;
 
+      let resolvedAccountId = null;
       if (accountId) {
         const account =
           await getOwnedAccount(
@@ -255,6 +278,13 @@ app.post(
             error: 'Invalid account.',
           });
         }
+        resolvedAccountId = accountId;
+      } else if (parsedLast4.value && typeof findOwnedAccountByLast4 === 'function') {
+        const matchedAccount = await findOwnedAccountByLast4(
+          req.user.id,
+          parsedLast4.value
+        );
+        resolvedAccountId = matchedAccount ? matchedAccount.id : null;
       }
 
       const parsedAmount = parsePositiveAmount(amount);
@@ -271,12 +301,100 @@ app.post(
         });
       }
 
-      const parsedType = validateEntryType(type);
+      let suggestion = null;
+      if (categorization && (normMerchant || rawMerchant || note)) {
+        suggestion = await categorization.suggestForTransaction(req.user.id, {
+          merchant: normMerchant,
+          rawMerchant,
+          note,
+          amount: parsedAmount.value,
+        });
+      }
+
+      const effectiveCategoryId = categoryId || suggestion?.categoryId || null;
+      const effectiveChannel = normChannel || suggestion?.paymentChannel || null;
+      const effectiveTypeInput =
+        type !== undefined
+          ? type
+          : suggestion?.entryType === 'SAVINGS'
+            ? 'SAVINGS'
+            : undefined;
+
+      // P0-8: the category must belong to the authenticated user. A foreign id
+      // and a nonexistent one both yield the same 400, so the response cannot be
+      // used to probe for another user's categories.
+      const categoryCheck = await authorizeCategory(
+        findOwnedCategory,
+        req.user.id,
+        effectiveCategoryId,
+        { requireValue: true }
+      );
+
+      if (!categoryCheck.ok) {
+        return res
+          .status(categoryCheck.status)
+          .json({
+            error: categoryCheck.error,
+          });
+      }
+
+      const parsedType = validateEntryType(effectiveTypeInput);
       if (!parsedType.ok) {
         return res.status(400).json({
           error: parsedType.error,
         });
       }
+
+      let resolvedGoalId = null;
+      if (goalId !== undefined && goalId !== null && goalId !== '') {
+        if (parsedType.value !== 'SAVINGS') {
+          return res.status(400).json({
+            error: 'Goals can only be linked to SAVINGS entries.',
+          });
+        }
+        const ownedGoal = await prisma.goal.findFirst({
+          where: { id: String(goalId), userId: req.user.id },
+          select: { id: true },
+        });
+        if (!ownedGoal) {
+          return res.status(400).json({ error: 'Invalid goal.' });
+        }
+        resolvedGoalId = ownedGoal.id;
+      }
+
+      let resolvedTagIds = [];
+      if (tagIds !== undefined) {
+        if (!Array.isArray(tagIds)) {
+          return res.status(400).json({ error: 'tagIds must be an array.' });
+        }
+        const uniqueTagIds = [...new Set(tagIds.filter((id) => typeof id === 'string' && id.trim() !== '').map((id) => id.trim()))];
+        if (uniqueTagIds.length > 0) {
+          const ownedTags = await prisma.tag.findMany({
+            where: { userId: req.user.id, id: { in: uniqueTagIds } },
+            select: { id: true },
+          });
+          if (ownedTags.length !== uniqueTagIds.length) {
+            return res.status(400).json({ error: 'Invalid tag reference.' });
+          }
+          resolvedTagIds = ownedTags.map((t) => t.id);
+        }
+      }
+
+      const upiRrn = extractCanonicalUpiRrnRef(normExternalRef);
+      if (upiRrn) {
+        const existingByUtr = await prisma.expense.findFirst({
+          where: buildUpiRrnCrossSourceWhere(req.user.id, upiRrn),
+          select: { id: true },
+        });
+        if (existingByUtr) {
+          return res.status(409).json({
+            error: 'This transaction has already been recorded.',
+            code: 'DUPLICATE_EXTERNAL_REF',
+          });
+        }
+      }
+
+      const persistedExternalRef = upiRrn ? upiRrn.canonicalRef : normExternalRef;
 
       const expense =
         await prisma.expense.create({
@@ -290,24 +408,51 @@ app.post(
               isRecurring || false,
             type: parsedType.value,
             userId: req.user.id,
-            categoryId,
-            accountId:
-              accountId || null,
+            categoryId: effectiveCategoryId,
+            accountId: resolvedAccountId,
+            goalId: resolvedGoalId,
             source: normSource,
-            externalRef: normExternalRef,
-            paymentChannel: normChannel,
+            externalRef: persistedExternalRef,
+            paymentChannel: effectiveChannel,
+            ...(resolvedTagIds.length > 0 && {
+              tags: {
+                create: resolvedTagIds.map((id) => ({ tagId: id })),
+              },
+            }),
           },
           include: {
             category: true,
             account: true,
+            splits: {
+              include: { category: true },
+              orderBy: { createdAt: 'asc' },
+            },
+            tags: {
+              include: { tag: true },
+            },
+            goal: {
+              select: { id: true, name: true, icon: true, color: true },
+            },
           },
         });
+
+      if (suggestion?.ruleId && categorization) {
+        await categorization.recordRuleMatch(suggestion.ruleId);
+      }
 
       if (normMerchant) {
         await upsertManagedMerchant(
           req.user.id,
           normMerchant
         );
+        if (categorization) {
+          await categorization.learnFromCorrection(req.user.id, {
+            merchant: normMerchant,
+            categoryId: effectiveCategoryId,
+            paymentChannel: effectiveChannel,
+            onlyIfUnset: true,
+          });
+        }
       }
 
       res.status(201).json(expense);
@@ -345,6 +490,8 @@ app.put(
         type,
         accountId,
         paymentChannel,
+        goalId,
+        tagIds,
       } = req.body;
 
       // P0-8: the category must belong to the authenticated user. A foreign id
@@ -412,10 +559,61 @@ app.put(
         return res.status(400).json({ error: parsedType.error });
       }
 
+      const existing = await prisma.expense.findFirst({
+        where: {
+          id: req.params.id,
+          userId: req.user.id,
+        },
+      });
+
+      if (!existing) {
+        return res.status(404).json({ error: 'Expense not found.' });
+      }
+
+      const nextType = parsedType.value || existing.type;
+      let updateGoalId;
+      if (goalId !== undefined) {
+        if (goalId === null || goalId === '') {
+          updateGoalId = null;
+        } else {
+          if (nextType !== 'SAVINGS') {
+            return res.status(400).json({ error: 'Goals can only be linked to SAVINGS entries.' });
+          }
+          const ownedGoal = await prisma.goal.findFirst({
+            where: { id: String(goalId), userId: req.user.id },
+            select: { id: true },
+          });
+          if (!ownedGoal) {
+            return res.status(400).json({ error: 'Invalid goal.' });
+          }
+          updateGoalId = ownedGoal.id;
+        }
+      }
+
+      let updateTagIds;
+      if (tagIds !== undefined) {
+        if (!Array.isArray(tagIds)) {
+          return res.status(400).json({ error: 'tagIds must be an array.' });
+        }
+        const uniqueTagIds = [...new Set(tagIds.filter((id) => typeof id === 'string' && id.trim() !== '').map((id) => id.trim()))];
+        if (uniqueTagIds.length > 0) {
+          const ownedTags = await prisma.tag.findMany({
+            where: { userId: req.user.id, id: { in: uniqueTagIds } },
+            select: { id: true },
+          });
+          if (ownedTags.length !== uniqueTagIds.length) {
+            return res.status(400).json({ error: 'Invalid tag reference.' });
+          }
+          updateTagIds = ownedTags.map((t) => t.id);
+        } else {
+          updateTagIds = [];
+        }
+      }
+
       const expense =
         await prisma.expense.update({
           where: {
-            id: req.params.id,
+            id: existing.id,
             userId: req.user.id,
           },
           data: {
@@ -441,10 +639,31 @@ app.put(
             ...(paymentChannel !== undefined && {
               paymentChannel: updateMode.value,
             }),
+            ...(updateGoalId !== undefined && {
+              goalId: updateGoalId,
+            }),
+            ...(updateTagIds !== undefined && {
+              tags: {
+                deleteMany: {},
+                ...(updateTagIds.length > 0 && {
+                  create: updateTagIds.map((id) => ({ tagId: id })),
+                }),
+              },
+            }),
           },
           include: {
             category: true,
             account: true,
+            splits: {
+              include: { category: true },
+              orderBy: { createdAt: 'asc' },
+            },
+            tags: {
+              include: { tag: true },
+            },
+            goal: {
+              select: { id: true, name: true, icon: true, color: true },
+            },
           },
         });
 
@@ -453,6 +672,20 @@ app.put(
           req.user.id,
           normMerchant
         );
+      }
+
+      if (
+        categorization &&
+        expense.merchant &&
+        (categoryId !== undefined || merchant !== undefined || paymentChannel !== undefined)
+      ) {
+        await categorization.learnFromCorrection(req.user.id, {
+          merchant: expense.merchant,
+          previousMerchant: existing.merchant,
+          categoryId: categoryId !== undefined ? expense.categoryId : undefined,
+          paymentChannel: paymentChannel !== undefined ? expense.paymentChannel : undefined,
+          onlyIfUnset: false,
+        });
       }
 
       res.json(expense);
@@ -488,6 +721,68 @@ app.delete(
       res.status(500).json({
         error: 'Failed to delete expense.',
       });
+    }
+  }
+);
+
+app.post(
+  '/api/expenses/quick-parse',
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const { text } = req.body || {};
+      if (typeof text !== 'string' || !text.trim()) {
+        return res.status(400).json({ error: 'Enter quick transaction text to parse.' });
+      }
+      if (text.length > 240) {
+        return res.status(400).json({ error: 'Quick entry text must be 240 characters or fewer.' });
+      }
+
+      const [accounts, categories, merchants] = await Promise.all([
+        prisma.account.findMany({
+          where: { userId: req.user.id, isActive: true },
+          select: { id: true, name: true, type: true, institution: true, last4: true },
+        }),
+        prisma.category.findMany({
+          where: { userId: req.user.id },
+          select: { id: true, name: true, icon: true, type: true },
+        }),
+        prisma.merchant.findMany({
+          where: { userId: req.user.id, isActive: true },
+          select: { id: true, name: true, aliases: true },
+        }),
+      ]);
+
+      const result = parseQuickEntryText(text, { accounts, categories, merchants });
+      if (!result.ok) {
+        return res.status(400).json({ error: result.error });
+      }
+
+      let matchedBy = result.matchedCategory ? 'KEYWORD' : null;
+      if (categorization && (result.parsed.merchant || result.parsed.note)) {
+        const suggestion = await categorization.suggestForTransaction(req.user.id, {
+          merchant: result.parsed.merchant,
+          rawMerchant: result.parsed.merchant,
+          note: result.parsed.note,
+          amount: result.parsed.amount,
+        });
+        if (suggestion?.categoryId) {
+          const ownedCat = categories.find((c) => c.id === suggestion.categoryId);
+          if (ownedCat) {
+            result.parsed.categoryId = ownedCat.id;
+            result.matchedCategory = ownedCat;
+            matchedBy = suggestion.matchedBy || 'RULE';
+          }
+        }
+        if (suggestion?.paymentChannel && !/upi|card|cash|neft|imps|wallet/i.test(text)) {
+          result.parsed.paymentChannel = suggestion.paymentChannel;
+        }
+      }
+
+      res.json({ ...result, matchedBy });
+    } catch (error) {
+      console.error('Quick parse error:', error);
+      res.status(500).json({ error: 'Failed to parse quick entry.' });
     }
   }
 );
@@ -561,6 +856,11 @@ app.get(
         cardStatements,
         accountTransfers,
         loans,
+        categorizationRules,
+        tags,
+        watchlists,
+        goals,
+        assets,
       ] = await Promise.all([
         prisma.user.findUnique({
           where: { id: userId },
@@ -569,7 +869,14 @@ app.get(
         prisma.category.findMany({ where: { userId }, orderBy: { name: 'asc' } }),
         prisma.account.findMany({ where: { userId }, orderBy: { name: 'asc' } }),
         prisma.merchant.findMany({ where: { userId }, orderBy: { name: 'asc' } }),
-        prisma.expense.findMany({ where: { userId }, orderBy: { date: 'desc' } }),
+        prisma.expense.findMany({
+          where: { userId },
+          include: {
+            splits: true,
+            tags: { include: { tag: { select: { id: true, name: true, color: true } } } },
+          },
+          orderBy: { date: 'desc' },
+        }),
         prisma.income.findMany({ where: { userId }, orderBy: { date: 'desc' } }),
         prisma.budget.findMany({ where: { userId } }),
         prisma.recurringRule.findMany({ where: { userId } }),
@@ -587,11 +894,23 @@ app.get(
           },
           orderBy: { createdAt: 'asc' },
         }),
+        prisma.categorizationRule.findMany({
+          where: { userId },
+          orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }],
+        }),
+        prisma.tag.findMany({ where: { userId }, orderBy: { name: 'asc' } }),
+        prisma.watchlist.findMany({ where: { userId }, orderBy: { createdAt: 'asc' } }),
+        prisma.goal.findMany({ where: { userId }, orderBy: { createdAt: 'asc' } }),
+        prisma.asset.findMany({
+          where: { userId },
+          include: { valuations: { orderBy: { asOfDate: 'asc' } } },
+          orderBy: { createdAt: 'asc' },
+        }),
       ]);
 
       const snapshot = {
         exportedAt: new Date().toISOString(),
-        version: 1,
+        version: 2,
         user,
         categories,
         accounts,
@@ -604,6 +923,11 @@ app.get(
         cardStatements,
         accountTransfers,
         loans,
+        categorizationRules,
+        tags,
+        watchlists,
+        goals,
+        assets,
       };
 
       const filename = `expense-tracker-backup-${appLocalDateString(new Date())}.json`;
