@@ -17,6 +17,8 @@ const {
   parseYesBankEmail,
   listAllMatchingMessageIds,
 } = require('../lib/gmailParser');
+const { buildEmiSuggestion } = require('../lib/emiMatcher');
+const { recordLoanPayment } = require('../lib/loanPaymentRecorder');
 
 const registerGmailRoutes = (app, { prisma, authenticateToken, helpers, categorization }) => {
   const {
@@ -716,8 +718,8 @@ app.get(
   authenticateToken,
   async (req, res) => {
     try {
-      const pending =
-        await prisma.pendingImport.findMany({
+      const [pending, activeLoans] = await Promise.all([
+        prisma.pendingImport.findMany({
           where: {
             userId: req.user.id,
             status: 'pending',
@@ -730,9 +732,34 @@ app.get(
           include: {
             category: true,
           },
-        });
+        }),
+        prisma.loan.findMany({
+          where: {
+            userId: req.user.id,
+            isActive: true,
+          },
+          include: {
+            emiSchedules: {
+              where: { status: 'SCHEDULED', confirmedPaymentId: null },
+              orderBy: { sequence: 'asc' },
+            },
+          },
+        }),
+      ]);
 
-      res.json(pending);
+      const enriched = pending.map((item) => ({
+        ...item,
+        emiSuggestion: buildEmiSuggestion({
+          amount: Number(item.amount),
+          date: item.date,
+          merchant: item.merchant,
+          note: item.note,
+          categoryName: item.category?.name,
+          loans: activeLoans,
+        }),
+      }));
+
+      res.json(enriched);
     } catch (error) {
       res.status(500).json({
         error:
@@ -880,10 +907,101 @@ app.post(
   authenticateToken,
   async (req, res) => {
     const {
+      target,
+      loanId,
+      kind,
+      scheduleId,
       categoryId,
       paymentChannel,
       accountId,
     } = req.body;
+
+    const normalizedTarget = target ? String(target).toUpperCase() : (loanId ? 'LOAN' : 'EXPENSE');
+
+    if (normalizedTarget === 'LOAN') {
+      if (!loanId) {
+        return res.status(400).json({ error: 'Please select a loan.' });
+      }
+
+      const ownedLoan = await prisma.loan.findFirst({
+        where: { id: String(loanId), userId: req.user.id },
+      });
+      if (!ownedLoan) {
+        return res.status(404).json({ error: 'Loan not found.' });
+      }
+
+      try {
+        const outcome = await prisma.$transaction(async (tx) => {
+          const pending = await tx.pendingImport.findFirst({
+            where: {
+              id: req.params.id,
+              userId: req.user.id,
+              status: 'pending',
+            },
+          });
+
+          if (!pending) {
+            return { status: 404, error: 'Pending import not found.' };
+          }
+
+          const claimed = await tx.pendingImport.updateMany({
+            where: {
+              id: pending.id,
+              userId: req.user.id,
+              status: 'pending',
+            },
+            data: { status: 'confirmed' },
+          });
+
+          if (claimed.count === 0) {
+            return { status: 409, error: 'Pending import was already confirmed.' };
+          }
+
+          const recorded = await recordLoanPayment({
+            db: tx,
+            loan: ownedLoan,
+            amount: Number(pending.amount),
+            date: pending.date,
+            kind: String(kind || 'EMI').toUpperCase(),
+            note: pending.note || pending.merchant,
+            source: pending.source || 'PENDING_IMPORT',
+            externalRef: `${pending.source}:${pending.sourceId}`,
+            scheduleId: scheduleId || null,
+          });
+
+          if (recorded.status !== 201) {
+            throw Object.assign(new Error(recorded.error || 'Failed to record loan payment.'), {
+              statusCode: recorded.status || 400,
+            });
+          }
+
+          return {
+            status: 200,
+            payment: recorded.payment,
+            loan: recorded.loan,
+            linkedScheduleId: recorded.linkedScheduleId,
+          };
+        });
+
+        if (outcome.status !== 200) {
+          return res.status(outcome.status).json({ error: outcome.error });
+        }
+
+        return res.json({
+          message: 'Loan payment recorded from pending import.',
+          target: 'LOAN',
+          payment: outcome.payment,
+          loan: outcome.loan,
+          linkedScheduleId: outcome.linkedScheduleId,
+        });
+      } catch (error) {
+        if (error?.statusCode) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        console.error('Confirm pending loan error:', error);
+        return res.status(500).json({ error: 'Failed to record loan payment from pending import.' });
+      }
+    }
 
       // P0-8: the category must belong to the authenticated user. A foreign id
       // and a nonexistent one both yield the same 400, so the response cannot be

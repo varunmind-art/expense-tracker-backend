@@ -12,6 +12,13 @@ const {
   summarizeLoanLedger,
 } = require('../lib/loanLedger');
 const {
+  LOAN_PAYMENT_KINDS,
+  ledgerAnchorPaise,
+  openingBalanceBefore,
+  resyncLoanLedger: resyncLoanLedgerWithClient,
+  recordLoanPayment,
+} = require('../lib/loanPaymentRecorder');
+const {
   MAX_PERIODS,
   roundHalfUp,
   buildAmortizationSchedule,
@@ -34,6 +41,7 @@ const {
 
 const registerLoanRoutes = (app, { prisma, authenticateToken, helpers }) => {
   const { getOwnedAccount } = helpers;
+  const resyncLoanLedger = (loan, client = prisma) => resyncLoanLedgerWithClient(loan, client);
 
 // ==========================================
 // 13b. LOANS
@@ -55,8 +63,6 @@ const registerLoanRoutes = (app, { prisma, authenticateToken, helpers }) => {
 //
 // Decision A (final): recording a loan payment never creates an `Expense` row.
 // `LoanPayment` is the single source of truth for actual loan payments.
-
-const LOAN_PAYMENT_KINDS = ['EMI', 'PREPAYMENT', 'PART_PAYMENT', 'ADJUSTMENT'];
 
 const loanNotFound = (res) => res.status(404).json({ error: 'Loan not found.' });
 
@@ -151,97 +157,9 @@ const ownedAccountExists = async (userId, accountId) => {
 };
 
 /**
- * Recompute every `outstandingAfter` and the loan's `currentPrincipal` from the
- * immutable ledger, oldest payment first.
- *
- * The starting balance is recovered from the FIRST payment
- * (`outstandingAfter + principal + extra`), which preserves a loan imported
- * mid-term: such a loan opens below its original principal and the ledger anchor
- * must stay there. With no payments at all the loan simply sits at its original
- * principal.
+ * Recompute every `outstandingAfter` and the loan's `currentPrincipal` via
+ * shared helper `loanPaymentRecorder.js`.
  */
-const ledgerAnchorPaise = (loan, orderedPayments) => {
-  const first = orderedPayments.length > 0 ? orderedPayments[0] : null;
-  if (!first || first.outstandingAfter === null || first.outstandingAfter === undefined) {
-    return toPaise(loan.originalPrincipal);
-  }
-  // outstandingAfter = opening - principal - extra, so this sum IS the opening
-  // balance the ledger started from. It is algebraically invariant under
-  // resync, which is what makes recomputation safe to repeat.
-  return toPaise(first.outstandingAfter) + toPaise(first.principalAmount) + toPaise(first.extraPrincipal);
-};
-
-/**
- * The balance immediately BEFORE a payment dated `cutover`.
- *
- * Only payments that precede it may reduce the balance. Subtracting a LATER
- * payment's principal (which `outstandingBalance` does, since it sums the whole
- * history) would compute the opening balance for the wrong point in the ledger
- * and produce a split for an impossible balance.
- *
- * `orderedPayments` must be the FULL ledger, oldest first, INCLUDING `excludeId`.
- * The anchor is read from the first row, and `outstandingAfter + principal +
- * extra` is algebraically invariant under a change to that row's own split, so
- * this stays correct even while the first payment is being edited. Reading the
- * anchor from a list that already had the edited row removed would instead
- * recover the opening balance of whichever row became first — a real defect that
- * produced a split for an impossible balance.
- *
- * @param {object} loan
- * @param {Array} orderedPayments every existing payment, oldest first
- * @param {Date} cutover when the payment being computed takes effect
- * @param {string|null} excludeId a payment to ignore when summing (the row being edited)
- */
-const openingBalanceBefore = (loan, orderedPayments, cutover, excludeId = null) => {
-  const cutoverMs = new Date(cutover).getTime();
-  let reductionPaise = 0;
-
-  for (const payment of orderedPayments) {
-    if (excludeId !== null && payment.id === excludeId) continue;
-    if (new Date(payment.date).getTime() < cutoverMs) {
-      reductionPaise += toPaise(payment.principalAmount) + toPaise(payment.extraPrincipal);
-    }
-  }
-
-  return fromPaise(Math.max(0, ledgerAnchorPaise(loan, orderedPayments) - reductionPaise));
-};
-
-const resyncLoanLedger = async (loan, client = prisma) => {
-  const payments = await client.loanPayment.findMany({
-    where: { loanId: loan.id },
-    orderBy: [{ date: 'asc' }, { createdAt: 'asc' }],
-  });
-
-  if (payments.length === 0) {
-    const currentPrincipal = Number(loan.originalPrincipal);
-    if (toPaise(loan.currentPrincipal) !== toPaise(currentPrincipal)) {
-      await client.loan.update({ where: { id: loan.id }, data: { currentPrincipal } });
-    }
-    return { payments, currentPrincipal };
-  }
-
-  let balancePaise = ledgerAnchorPaise(loan, payments);
-
-  for (const payment of payments) {
-    balancePaise -= toPaise(payment.principalAmount) + toPaise(payment.extraPrincipal);
-    if (balancePaise < 0) balancePaise = 0;
-    const outstandingAfter = fromPaise(balancePaise);
-    if (toPaise(payment.outstandingAfter) !== toPaise(outstandingAfter)) {
-      await client.loanPayment.update({
-        where: { id: payment.id },
-        data: { outstandingAfter },
-      });
-      payment.outstandingAfter = outstandingAfter;
-    }
-  }
-
-  const currentPrincipal = fromPaise(balancePaise);
-  if (toPaise(loan.currentPrincipal) !== toPaise(currentPrincipal)) {
-    await client.loan.update({ where: { id: loan.id }, data: { currentPrincipal } });
-  }
-
-  return { payments, currentPrincipal };
-};
 
 /**
  * Attach actual payments to the periods of a lifetime schedule.
@@ -682,120 +600,46 @@ app.post(
       if (!loan) return loanNotFound(res);
 
       const body = req.body || {};
-      const rawKind = String(body.kind || 'EMI').toUpperCase();
-      if (!LOAN_PAYMENT_KINDS.includes(rawKind)) {
-        return res.status(400).json({
-          error: `Invalid payment kind. Expected one of: ${LOAN_PAYMENT_KINDS.join(', ')}.`,
-        });
-      }
-
-      const amount = num(body.amount === undefined ? body.totalAmount : body.amount);
-      if (!Number.isFinite(amount) || amount <= 0) {
-        return res.status(400).json({ error: 'Payment amount must be greater than zero.' });
-      }
-
-      const date = body.date === undefined ? new Date() : new Date(body.date);
-      if (Number.isNaN(date.getTime())) {
-        return res.status(400).json({ error: 'Payment date is not a valid date.' });
-      }
-
-      const note = body.note === undefined || body.note === null ? null : String(body.note).slice(0, 500);
-
-      const result = await prisma.$transaction(async (db) => {
-        const history = await db.loanPayment.findMany({
-          where: { loanId: loan.id },
-          orderBy: [{ date: 'asc' }, { createdAt: 'asc' }],
-        });
-
-        const opening = openingBalanceBefore(loan, history, date);
-
-        const allocation = computePaymentAllocation({
-          openingBalance: opening,
-          annualRatePercent: loan.interestRate ?? 0,
-          amount,
-          // An ADJUSTMENT is a labelled part-payment: principal only, no interest.
-          kind: rawKind === 'ADJUSTMENT' ? 'PREPAYMENT' : rawKind,
-          note,
-          date,
-        });
-
-        if (!allocation.ok) return { error: allocation.error };
-
-        let principalAmount = allocation.principalAmount;
-        let interestAmount = allocation.interestAmount;
-        let extraPrincipal = allocation.extraPrincipal;
-
-        // The user may supply the split explicitly (the checkpoint allows it),
-        // but it must reconcile against the total and against the balance.
-        const explicitSplit = ['principalAmount', 'interestAmount', 'extraPrincipal'].some(
-          (key) => body[key] !== undefined && body[key] !== null
-        );
-
-        if (explicitSplit) {
-          const p = num(body.principalAmount);
-          const i = num(body.interestAmount);
-          const e = num(body.extraPrincipal);
-          if (![p, i, e].every((value) => Number.isFinite(value) && value >= 0)) {
-            return { error: 'Payment split amounts must be non-negative numbers.' };
+      const explicitSplit = ['principalAmount', 'interestAmount', 'extraPrincipal'].some(
+        (key) => body[key] !== undefined && body[key] !== null
+      )
+        ? {
+            principalAmount: body.principalAmount,
+            interestAmount: body.interestAmount,
+            extraPrincipal: body.extraPrincipal,
           }
-          // Reject an impossible balance before arguing about the split.
-          if (toPaise(p) + toPaise(e) > toPaise(opening)) {
-            return { error: 'Payment would drive the outstanding balance below zero.' };
-          }
-          if (toPaise(p) + toPaise(i) + toPaise(e) !== toPaise(allocation.totalAmount)) {
-            return { error: 'The payment split must add up to the total amount.' };
-          }
-          principalAmount = fromPaise(toPaise(p));
-          interestAmount = fromPaise(toPaise(i));
-          extraPrincipal = fromPaise(toPaise(e));
-        }
+        : null;
 
-        const outstandingAfter = fromPaise(
-          Math.max(0, toPaise(opening) - toPaise(principalAmount) - toPaise(extraPrincipal))
-        );
+      const result = await prisma.$transaction((db) =>
+        recordLoanPayment({
+          db,
+          loan,
+          amount: body.amount === undefined ? body.totalAmount : body.amount,
+          date: body.date,
+          kind: body.kind || 'EMI',
+          note: body.note,
+          source: body.source || 'MANUAL',
+          externalRef: body.externalRef ?? null,
+          scheduleId: body.scheduleId ?? null,
+          explicitSplit,
+          autoMatchSchedule: true,
+        })
+      );
 
-        const payment = await db.loanPayment.create({
-          data: {
-            loanId: loan.id,
-            date,
-            totalAmount: fromPaise(toPaise(principalAmount) + toPaise(interestAmount) + toPaise(extraPrincipal)),
-            principalAmount,
-            interestAmount,
-            extraPrincipal,
-            outstandingAfter,
-            note,
-          },
-        });
-
-        const updatedLoan = await db.loan.update({
-          where: { id: loan.id },
-          data: {
-            currentPrincipal: outstandingAfter,
-            // A loan with no stated start date takes it from its first payment.
-            ...(loan.startDate ? {} : { startDate: date }),
-          },
-        });
-
-        return { payment, loan: updatedLoan };
-      });
-
-      if (result.error) return res.status(400).json({ error: result.error });
-
-      // A back-dated payment can change the running balance of the rows after it;
-      // resync the chain so outstandingAfter and currentPrincipal stay exact.
-      await resyncLoanLedger(loan);
-      const updatedLoan = await prisma.loan.findUnique({ where: { id: loan.id } });
-      const payments = await prisma.loanPayment.findMany({
-        where: { loanId: loan.id },
-        orderBy: [{ date: 'asc' }, { createdAt: 'asc' }],
-      });
+      if (result.status !== 201) {
+        return res.status(result.status || 400).json({ error: result.error });
+      }
 
       res.status(201).json({
-        payment: serializePayment(payments.find((p) => p.id === result.payment.id) || result.payment),
-        loan: serializeLoan(updatedLoan),
-        summary: summarizeLoan(updatedLoan, payments),
+        payment: serializePayment(result.payment),
+        loan: serializeLoan(result.loan),
+        summary: summarizeLoan(result.loan, result.payments),
+        linkedScheduleId: result.linkedScheduleId,
       });
     } catch (error) {
+      if (isUniqueViolation(error)) {
+        return res.status(409).json({ error: 'This loan payment was already recorded.' });
+      }
       console.error('Record loan payment error:', error);
       res.status(500).json({ error: 'Failed to record payment.' });
     }
