@@ -9,6 +9,7 @@ const {
   normaliseAccountLast4,
 } = require('../lib/externalRef');
 const { parseQuickEntryText } = require('../lib/quickEntry');
+const { recordLoanPayment } = require('../lib/loanPaymentRecorder');
 const {
   parsePositiveAmount,
   parseOptionalDate,
@@ -783,6 +784,85 @@ app.post(
     } catch (error) {
       console.error('Quick parse error:', error);
       res.status(500).json({ error: 'Failed to parse quick entry.' });
+    }
+  }
+);
+
+app.post(
+  '/api/expenses/:id/move-to-loan',
+  authenticateToken,
+  async (req, res) => {
+    const { loanId, kind = 'EMI', scheduleId = null } = req.body || {};
+
+    if (!loanId || typeof loanId !== 'string') {
+      return res.status(400).json({ error: 'Please select a loan.' });
+    }
+
+    try {
+      const outcome = await prisma.$transaction(async (tx) => {
+        const expense = await tx.expense.findFirst({
+          where: { id: req.params.id, userId: req.user.id },
+        });
+        if (!expense) {
+          return { status: 404, error: 'Expense not found.' };
+        }
+
+        const loan = await tx.loan.findFirst({
+          where: { id: loanId, userId: req.user.id },
+        });
+        if (!loan) {
+          return { status: 404, error: 'Loan not found.' };
+        }
+
+        const recorded = await recordLoanPayment({
+          db: tx,
+          loan,
+          amount: Number(expense.amount),
+          date: expense.date,
+          kind: String(kind || 'EMI').toUpperCase(),
+          note: expense.note || expense.merchant || 'Moved from Expenses',
+          source: expense.source || 'MANUAL',
+          externalRef: expense.externalRef || `expense:${expense.id}`,
+          scheduleId: scheduleId || null,
+        });
+
+        if (recorded.status !== 201) {
+          throw Object.assign(new Error(recorded.error || 'Failed to record loan payment.'), {
+            statusCode: recorded.status || 400,
+          });
+        }
+
+        await tx.expense.delete({ where: { id: expense.id } });
+
+        return {
+          status: 200,
+          deletedExpenseId: expense.id,
+          payment: recorded.payment,
+          loan: recorded.loan,
+          linkedScheduleId: recorded.linkedScheduleId,
+        };
+      });
+
+      if (outcome.status !== 200) {
+        return res.status(outcome.status).json({ error: outcome.error });
+      }
+
+      res.json({
+        message: 'Expense moved to Loans.',
+        deletedExpenseId: outcome.deletedExpenseId,
+        payment: outcome.payment,
+        loan: outcome.loan,
+        linkedScheduleId: outcome.linkedScheduleId,
+      });
+    } catch (error) {
+      if (error?.statusCode) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      if (error?.code === 'P2002') {
+        return res.status(409).json({ error: 'This loan payment was already recorded.' });
+      }
+      console.error('Move expense to loan error:', error);
+      res.status(500).json({ error: 'Failed to move expense to loan.' });
     }
   }
 );
