@@ -35,6 +35,7 @@ const {
   dueDateInMonth,
   startOfDay,
 } = require('./loans');
+const { appLocalDateString } = require('./dateRange');
 
 // ---------------------------------------------------------------------------
 // vocabulary
@@ -395,7 +396,9 @@ const inferKind = (rawKind, note, amount) => {
 
 const fingerprint = ({ kind, date, amount }) => {
   const d = asDate(date);
-  const stamp = d ? `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}` : 'no-date';
+  // Use application-local IST calendar day so rows stored at UTC midnight
+  // (e.g. from Render) and IST midnight (e.g. from local dev) fingerprint identically.
+  const stamp = d ? appLocalDateString(d) : 'no-date';
   return `${kind}|${stamp}|${Math.abs(toPaise(amount))}`;
 };
 
