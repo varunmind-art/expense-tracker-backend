@@ -18,6 +18,8 @@ const {
   resyncLoanLedger: resyncLoanLedgerWithClient,
   recordLoanPayment,
 } = require('../lib/loanPaymentRecorder');
+const { parseLoanStatementText } = require('../lib/loanStatementParser');
+const { appLocalDateString } = require('../lib/dateRange');
 const {
   MAX_PERIODS,
   roundHalfUp,
@@ -1433,29 +1435,118 @@ app.get('/api/loans/:id/reconciliation', authenticateToken, async (req, res) => 
 
 // ---- import: dry run, then commit ---------------------------------------
 
+const buildStatementImportPlan = ({ body, context, existingRateChanges = [] }) => {
+  let statementParsed = null;
+  let input;
+
+  if (typeof body?.statementText === 'string' && body.statementText.trim() !== '') {
+    statementParsed = parseLoanStatementText(body.statementText);
+    if (statementParsed.rows.length === 0 && statementParsed.rateChanges.length === 0) {
+      return {
+        error:
+          'No transactions could be read from this statement. Make sure it is a bank loan account statement PDF or upload a CSV file.',
+      };
+    }
+    input = statementParsed.rows;
+  } else if (body?.csv !== undefined) {
+    input = body.csv;
+  } else if (body?.rows !== undefined) {
+    input = body.rows;
+  } else {
+    return { error: 'Provide `statementText`, `csv` text, or a `rows` array.' };
+  }
+
+  const statedBankBalance =
+    statementParsed?.metadata?.statedBankBalance ??
+    (body?.statedBalance !== undefined && body?.statedBalance !== '' && Number.isFinite(num(body.statedBalance))
+      ? num(body.statedBalance)
+      : null);
+
+  const preview = previewImport({
+    input,
+    loan: {
+      ...context.loan,
+      ...(statedBankBalance !== null ? { statedBankBalance } : {}),
+    },
+    disbursements: context.disbursements,
+    interestPostings: context.interestPostings,
+    payments: context.payments,
+  });
+
+  // Match NEW repayments against SCHEDULED EMI rows (using IST calendar day so
+  // UTC Render and IST local hosts agree 100%).
+  const availableSchedules = (context.emiSchedules || []).filter(
+    (s) => String(s.status || '').toUpperCase() === 'SCHEDULED' && !s.confirmedPaymentId
+  );
+  const usedScheduleIds = new Set();
+  const scheduleMatches = new Map(); // row.index -> schedule row
+  for (const row of preview.rows) {
+    if (row.status !== 'NEW' || row.kind !== LEDGER_KIND.REPAYMENT) continue;
+    const rowDay = appLocalDateString(row.date);
+    const rowPaise = toPaise(row.amount);
+    const match = availableSchedules.find(
+      (s) =>
+        !usedScheduleIds.has(s.id) &&
+        appLocalDateString(s.dueDate) === rowDay &&
+        toPaise(s.amount) === rowPaise
+    );
+    if (match) {
+      usedScheduleIds.add(match.id);
+      scheduleMatches.set(row.index, match);
+    }
+  }
+
+  // Classify parsed rate changes as NEW vs DUPLICATE against existing LoanRateChange rows
+  const rateChanges = (statementParsed?.rateChanges || []).map((rc) => {
+    const exists = existingRateChanges.some(
+      (existing) =>
+        appLocalDateString(existing.effectiveDate) === rc.effectiveDate &&
+        Math.abs(decimalToNumber(existing.annualRatePercent) - rc.annualRatePercent) < 0.001
+    );
+    return {
+      ...rc,
+      status: exists ? 'DUPLICATE' : 'NEW',
+    };
+  });
+
+  return {
+    preview,
+    statementParsed,
+    scheduleMatches,
+    schedulesToConfirm: [...scheduleMatches.values()].map(serializeScheduleRow),
+    rateChanges,
+  };
+};
+
 app.post('/api/loans/:id/import/preview', authenticateToken, async (req, res) => {
   try {
     const context = await loadLoanLedgerContext(req.user.id, req.params.id);
     if (!context) return loanNotFound(res);
 
-    const input = req.body?.csv !== undefined ? req.body.csv : req.body?.rows;
-    if (input === undefined) {
-      return res.status(400).json({ error: 'Provide `csv` text or a `rows` array.' });
-    }
-
-    const preview = previewImport({
-      input,
-      loan: context.loan,
-      disbursements: context.disbursements,
-      interestPostings: context.interestPostings,
-      payments: context.payments,
+    const existingRateChanges = await prisma.loanRateChange.findMany({
+      where: { loanId: context.loan.id },
+      orderBy: { effectiveDate: 'asc' },
     });
+
+    const plan = buildStatementImportPlan({
+      body: req.body,
+      context,
+      existingRateChanges,
+    });
+    if (plan.error) {
+      return res.status(400).json({ error: plan.error });
+    }
 
     res.json({
       loanId: context.loan.id,
       dryRun: true,
       committed: false,
-      ...preview,
+      ...plan.preview,
+      detectedFormat: plan.statementParsed?.detectedFormat || 'CSV',
+      statementMetadata: plan.statementParsed?.metadata || null,
+      statementWarnings: plan.statementParsed?.warnings || [],
+      rateChanges: plan.rateChanges,
+      schedulesToConfirm: plan.schedulesToConfirm,
       // Nothing above this line wrote anything. The commit endpoint is separate
       // and refuses to run unless it is explicitly asked to.
     });
@@ -1478,19 +1569,24 @@ app.post('/api/loans/:id/import/commit', authenticateToken, async (req, res) => 
       });
     }
 
-    const context = await loadLoanLedgerContext(req.user.id, loan.id);
-    const input = req.body?.csv !== undefined ? req.body.csv : req.body?.rows;
-    if (input === undefined) {
-      return res.status(400).json({ error: 'Provide `csv` text or a `rows` array.' });
+    const [context, existingRateChanges] = await Promise.all([
+      loadLoanLedgerContext(req.user.id, loan.id),
+      prisma.loanRateChange.findMany({
+        where: { loanId: loan.id },
+        orderBy: { effectiveDate: 'asc' },
+      }),
+    ]);
+
+    const plan = buildStatementImportPlan({
+      body: req.body,
+      context,
+      existingRateChanges,
+    });
+    if (plan.error) {
+      return res.status(400).json({ error: plan.error });
     }
 
-    const preview = previewImport({
-      input,
-      loan: context.loan,
-      disbursements: context.disbursements,
-      interestPostings: context.interestPostings,
-      payments: context.payments,
-    });
+    const { preview, statementParsed, scheduleMatches, rateChanges } = plan;
 
     if (preview.blocking) {
       return res.status(400).json({
@@ -1500,11 +1596,28 @@ app.post('/api/loans/:id/import/commit', authenticateToken, async (req, res) => 
     }
 
     const onlyNew = preview.rows.filter((row) => row.status === 'NEW');
-    if (onlyNew.length === 0) {
+    const newRateChanges = rateChanges.filter((rc) => rc.status === 'NEW');
+
+    const statementDateStr = statementParsed?.metadata?.statementDate || null;
+    const statementAsOfDate = statementDateStr ? new Date(`${statementDateStr}T00:00:00.000Z`) : null;
+    const shouldAdvanceStatementAsOf =
+      statementAsOfDate &&
+      !Number.isNaN(statementAsOfDate.getTime()) &&
+      (!loan.statementAsOf || statementAsOfDate.getTime() > new Date(loan.statementAsOf).getTime());
+
+    if (onlyNew.length === 0 && newRateChanges.length === 0 && !shouldAdvanceStatementAsOf) {
       return res.json({
         message: 'Nothing to import: every row is already recorded.',
-        imported: { disbursements: 0, interestPostings: 0, payments: 0 },
+        imported: {
+          disbursements: 0,
+          interestPostings: 0,
+          payments: 0,
+          schedulesConfirmed: 0,
+          rateChanges: 0,
+        },
         skipped: preview.summary.duplicates,
+        statementMetadata: statementParsed?.metadata || null,
+        reconciliation: preview.reconciliation,
       });
     }
 
@@ -1512,6 +1625,8 @@ app.post('/api/loans/:id/import/commit', authenticateToken, async (req, res) => 
       let disbursements = 0;
       let interestPostings = 0;
       let paymentsCreated = 0;
+      let schedulesConfirmed = 0;
+      let rateChangesCreated = 0;
 
       for (const row of onlyNew) {
         if (row.kind === 'DISBURSEMENT') {
@@ -1548,7 +1663,8 @@ app.post('/api/loans/:id/import/commit', authenticateToken, async (req, res) => 
           // A repayment. Its split is whatever the bank verified — possibly
           // nothing, in which case the split is zero and flagged unverified.
           const allocation = row.allocation || { principalAmount: 0, interestAmount: 0, extraPrincipal: 0 };
-          await db.loanPayment.create({
+          const matchedSchedule = scheduleMatches.get(row.index) || null;
+          const payment = await db.loanPayment.create({
             data: {
               loanId: loan.id,
               date: row.date,
@@ -1562,23 +1678,76 @@ app.post('/api/loans/:id/import/commit', authenticateToken, async (req, res) => 
               status: 'CONFIRMED',
               allocationVerified: row.allocationVerified,
               externalRef: row.reference,
+              scheduledDate: matchedSchedule ? matchedSchedule.dueDate : null,
             },
           });
           paymentsCreated += 1;
+
+          if (matchedSchedule) {
+            await db.loanEmiSchedule.update({
+              where: { id: matchedSchedule.id },
+              data: {
+                status: 'CONFIRMED',
+                confirmedPaymentId: payment.id,
+              },
+            });
+            schedulesConfirmed += 1;
+          }
         }
       }
 
-      return { disbursements, interestPostings, payments: paymentsCreated };
+      for (const rc of newRateChanges) {
+        await db.loanRateChange.create({
+          data: {
+            loanId: loan.id,
+            effectiveDate: new Date(`${rc.effectiveDate}T00:00:00.000Z`),
+            annualRatePercent: roundHalfUp(rc.annualRatePercent, 3),
+            note: rc.note,
+          },
+        });
+        rateChangesCreated += 1;
+      }
+
+      const loanUpdates = {};
+      if (shouldAdvanceStatementAsOf) {
+        loanUpdates.statementAsOf = statementAsOfDate;
+      }
+      if (newRateChanges.length > 0) {
+        const latestNewRate = newRateChanges[newRateChanges.length - 1];
+        const latestExistingDate =
+          existingRateChanges.length > 0
+            ? appLocalDateString(existingRateChanges[existingRateChanges.length - 1].effectiveDate)
+            : null;
+        if (!latestExistingDate || latestNewRate.effectiveDate >= latestExistingDate) {
+          loanUpdates.interestRate = roundHalfUp(latestNewRate.annualRatePercent, 3);
+        }
+      }
+
+      if (Object.keys(loanUpdates).length > 0) {
+        await db.loan.update({
+          where: { id: loan.id },
+          data: loanUpdates,
+        });
+      }
+
+      return {
+        disbursements,
+        interestPostings,
+        payments: paymentsCreated,
+        schedulesConfirmed,
+        rateChanges: rateChangesCreated,
+      };
     });
 
     // Recompute the derived columns from the ledger after an import.
-    await resyncDisbursedPrincipal(loan);
-    await resyncLoanLedger(loan);
+    const updatedLoan = await resyncDisbursedPrincipal(loan);
+    await resyncLoanLedger(updatedLoan);
 
     res.status(201).json({
       message: 'Import committed.',
       imported: result,
       skipped: preview.summary.duplicates,
+      statementMetadata: statementParsed?.metadata || null,
       reconciliation: preview.reconciliation,
     });
   } catch (error) {
