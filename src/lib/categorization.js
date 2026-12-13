@@ -12,7 +12,17 @@ const RULE_ENTRY_TYPES = Object.freeze(['EXPENSE', 'SAVINGS', 'TRANSFER']);
 const RULE_SOURCES = Object.freeze(['USER', 'LEARNED']);
 const MAX_AMOUNT = 99999999.99;
 
-const GENERIC_MERCHANT_PLACEHOLDERS = new Set(['unknown', 'yes bank transaction']);
+const GENERIC_MERCHANT_PLACEHOLDERS = new Set([
+  'unknown',
+  'yes bank transaction',
+  'icici bank transaction',
+  'amazon pay transaction',
+  'hdfc bank transaction',
+  'axis bank transaction',
+  'sbi transaction',
+  'union bank transaction',
+  'bank transaction',
+]);
 
 const UNMATCHED_RESULT = Object.freeze({
   matched: false,
