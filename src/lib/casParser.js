@@ -120,6 +120,13 @@ const extractTextFromPdfBuffer = (buffer) => {
 
   const combined = extracted.join('\n').trim();
   if (!combined) {
+    if (/\/Encrypt\b/.test(latin)) {
+      return {
+        ok: false,
+        error:
+          'This PDF is password-protected. Enter the PDF password in the upload dialog to unlock it in your browser, or paste the statement summary text.',
+      };
+    }
     return {
       ok: false,
       error:
@@ -173,11 +180,12 @@ const MONTHS_SHORT = {
 
 const parseCasDate = (raw) => {
   if (!raw) return null;
-  const m = /(\d{1,2})[-/]([A-Za-z]{3})[-/](\d{4})/.exec(raw);
+  const m = /(\d{1,2})[-/]([A-Za-z]{3})[-/](\d{2,4})/.exec(raw);
   if (m) {
     const day = Number(m[1]);
     const mIdx = MONTHS_SHORT[m[2].toLowerCase()];
-    const year = Number(m[3]);
+    const rawYear = Number(m[3]);
+    const year = rawYear < 100 ? 2000 + rawYear : rawYear;
     if (mIdx !== undefined && day >= 1 && day <= 31) {
       return new Date(Date.UTC(year, mIdx, day) - 330 * 60000);
     }
@@ -188,11 +196,11 @@ const parseCasDate = (raw) => {
 const FOLIO_RE = /Folio\s*(?:No\.?)?\s*[:#-]?\s*([A-Z0-9/-]{4,32})/i;
 const ISIN_RE = /\bISIN\s*[:#-]?\s*(INF[A-Z0-9]{9})\b/i;
 const SCHEME_PREFIX_RE = /^(?:[A-Z0-9]{2,10}[-–]\s*)?(.+?(?:Fund|Scheme|ETF|Index|Plan|Growth|IDCW|Dividend).*)$/i;
-const UNITS_RE = /Closing\s+Unit\s+Balance\s*[:#-]?\s*([0-9,]+\.?\d*)/i;
+const UNITS_RE = /Closing\s+(?:Unit\s+)?Balance\s*[:#-]?\s*([0-9,]+\.?\d*)/i;
 const NAV_RE = /NAV(?:\s+on\s+[0-9]{1,2}[-/][A-Za-z]{3}[-/][0-9]{2,4})?\s*[:#-]?\s*(?:INR|Rs\.?|₹)?\s*([0-9,]+\.?\d*)/i;
 const COST_RE = /(?:Total\s+)?Cost\s+Value\s*[:#-]?\s*(?:INR|Rs\.?|₹)?\s*([0-9,]+\.?\d*)/i;
 const MARKET_RE =
-  /(?:Market\s+Value|Valuation(?:\s+on\s+([0-9]{1,2}[-/][A-Za-z]{3}[-/][0-9]{4}))?)\s*(?:on\s+([0-9]{1,2}[-/][A-Za-z]{3}[-/][0-9]{4}))?\s*[:#-]?\s*(?:INR|Rs\.?|₹)?\s*([0-9,]+\.?\d*)/i;
+  /(?:Market\s+Value|Valuation(?:\s+on\s+([0-9]{1,2}[-/][A-Za-z]{3}[-/][0-9]{2,4}))?)\s*(?:on\s+([0-9]{1,2}[-/][A-Za-z]{3}[-/][0-9]{2,4}))?\s*[:#-]?\s*(?:INR|Rs\.?|₹)?\s*([0-9,]+\.?\d*)/i;
 
 /**
  * Parses CAMS / KFintech CAS statement text into structured mutual fund holdings.

@@ -279,3 +279,27 @@ test('Phase 1-3 hardening: rate limiters and full Phase 1-3 JSON backup fields a
   assert.match(expensesSrc, /goals/);
   assert.match(expensesSrc, /assets/);
 });
+
+test('extractTextFromPdfBuffer reports password-protected error when PDF has /Encrypt dictionary', () => {
+  const encryptedPdf = Buffer.from(
+    '%PDF-1.7\n1 0 obj\n<< /Encrypt 2 0 R >>\nendobj\n%%EOF',
+    'latin1'
+  );
+  const res = extractTextFromPdfBuffer(encryptedPdf);
+  assert.equal(res.ok, false);
+  assert.match(res.error, /password-protected/i);
+});
+
+test('parseCasText supports Closing Balance and 2-digit year valuation dates', () => {
+  const text = `
+Folio No: 55667788
+Quant Small Cap Fund - Direct Plan - Growth (ISIN: INF966L01689)
+Closing Balance: 200.500  NAV on 08-Dec-26: INR 250.00  Cost Value: 40,000.00  Market Value on 08-Dec-26: INR 50,125.00
+`;
+  const res = parseCasText(text);
+  assert.equal(res.holdings.length, 1);
+  assert.equal(res.holdings[0].units, 200.5);
+  assert.equal(res.holdings[0].currentValue, 50125);
+  assert.ok(res.holdings[0].asOfDate instanceof Date);
+  assert.equal(res.holdings[0].asOfDate.getUTCFullYear(), 2026);
+});
