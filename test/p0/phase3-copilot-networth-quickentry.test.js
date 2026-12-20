@@ -303,3 +303,74 @@ Closing Balance: 200.500  NAV on 08-Dec-26: INR 250.00  Cost Value: 40,000.00  M
   assert.ok(res.holdings[0].asOfDate instanceof Date);
   assert.equal(res.holdings[0].asOfDate.getUTCFullYear(), 2026);
 });
+
+test('parseCasText parses tabular CAMS/KFintech Consolidated Account Summary PDFs (with Cost Value, wrapped lines, and scheme numbers)', () => {
+  const camsSummary = `
+Consolidated Account Summary
+As on 12-Dec-2026
+Folio No. ISIN Scheme Name Cost Value (INR) Unit Balance NAV Date NAV (INR) Market Value (INR) Registrar
+10293847/89 INF179K01UT0 HDFC Nifty 50 Index Fund - Direct Plan - Growth 65,000.00 412.560 12-Dec-2026 218.4500 90,123.73 CAMS
+99887766 / 0 INF879O01027 Parag Parikh Flexi Cap Fund - Direct Plan - 85,000.00 1,250.000 12-Dec-2026 88.2000 1,10,250.00 CAMS
+Growth
+55667788 INF200K01T51 SBI Small Cap Fund - Direct
+Plan - Growth 40,000.00 200.000 12-Dec-2026 185.0000 37,000.00 KFINTECH
+99999999 INF090I01239 Franklin Zero Balance Fund 0.00 0.000 12-Dec-2026 10.00 0.00 CAMS
+Total 1,90,000.00 2,37,373.73
+Page 1 of 2
+`;
+
+  const res = parseCasText(camsSummary);
+  assert.equal(res.holdings.length, 3);
+
+  assert.equal(res.holdings[0].isin, 'INF179K01UT0');
+  assert.equal(res.holdings[0].folioNumber, '10293847/89');
+  assert.equal(res.holdings[0].name, 'HDFC Nifty 50 Index Fund - Direct Plan - Growth');
+  assert.equal(res.holdings[0].investedAmount, 65000);
+  assert.equal(res.holdings[0].units, 412.56);
+  assert.equal(res.holdings[0].nav, 218.45);
+  assert.equal(res.holdings[0].currentValue, 90123.73);
+
+  assert.equal(res.holdings[1].isin, 'INF879O01027');
+  assert.equal(res.holdings[1].folioNumber, '99887766/0');
+  assert.equal(res.holdings[1].name, 'Parag Parikh Flexi Cap Fund - Direct Plan - Growth');
+  assert.equal(res.holdings[1].investedAmount, 85000);
+  assert.equal(res.holdings[1].units, 1250);
+  assert.equal(res.holdings[1].currentValue, 110250);
+
+  assert.equal(res.holdings[2].isin, 'INF200K01T51');
+  assert.equal(res.holdings[2].name, 'SBI Small Cap Fund - Direct Plan - Growth');
+  assert.equal(res.holdings[2].investedAmount, 40000);
+  assert.equal(res.holdings[2].currentValue, 37000);
+
+  assert.equal(res.summary.totalInvested, 190000);
+  assert.equal(res.summary.totalCurrentValue, 237373.73);
+});
+
+test('parseCasText parses classic CAMS Summary without Cost Value column and AMC Portfolio Summary fallback', () => {
+  const noCostSummary = `
+Consolidated Account Summary
+Folio No. ISIN Scheme Name Unit Balance NAV Date NAV (INR) Market Value (INR) Registrar
+12345678 INF846K01EW2 Axis Midcap 150 Fund - Direct Growth 500.000 12-Dec-2026 95.50 47,750.00 KFINTECH
+`;
+  const r1 = parseCasText(noCostSummary);
+  assert.equal(r1.holdings.length, 1);
+  assert.equal(r1.holdings[0].isin, 'INF846K01EW2');
+  assert.equal(r1.holdings[0].units, 500);
+  assert.equal(r1.holdings[0].nav, 95.5);
+  assert.equal(r1.holdings[0].currentValue, 47750);
+  assert.equal(r1.holdings[0].investedAmount, 47750);
+
+  const amcOnly = `
+PORTFOLIO SUMMARY
+Mutual Fund Cost Value (INR) Market Value (INR)
+HDFC Mutual Fund 65,000.00 90,123.73
+PPFAS Mutual Fund 85,000.00 1,10,250.00
+Total 1,50,000.00 2,00,373.73
+`;
+  const r2 = parseCasText(amcOnly);
+  assert.equal(r2.holdings.length, 2);
+  assert.equal(r2.holdings[0].name, 'HDFC Mutual Fund');
+  assert.equal(r2.holdings[0].investedAmount, 65000);
+  assert.equal(r2.holdings[0].currentValue, 90123.73);
+  assert.equal(r2.holdings[1].currentValue, 110250);
+});
