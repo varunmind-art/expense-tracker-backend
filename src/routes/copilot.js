@@ -209,13 +209,56 @@ const registerCopilotRoutes = (app, { prisma, authenticateToken, getNow }) => {
         result = runCashflowTool({ cashflow, bills });
       } else {
         // EXPENSE queries: compare_periods, explain_spike, spending_summary
-        const lookbackStart = fromCivil(toCivil(now).year - 1, 0, 1);
+        // Load user's catalog so Copilot matches real categories, saved merchants/aliases, and tags
+        const [userCategories, userMerchants, userTags] = await Promise.all([
+          prisma.category.findMany({
+            where: { userId: req.user.id, type: 'EXPENSE' },
+            select: { id: true, name: true, type: true },
+          }),
+          prisma.merchant.findMany({
+            where: { userId: req.user.id },
+            select: { id: true, name: true, aliases: true },
+          }),
+          prisma.tag.findMany({
+            where: { userId: req.user.id },
+            select: { id: true, name: true },
+          }),
+        ]);
+
+        const refinedIntent = classifyIntent(question, now, {
+          categories: userCategories,
+          merchants: userMerchants,
+          tags: userTags,
+        });
+
+        // Compute exact date range required (all-time queries omit date bounds completely)
+        const expenseWhere = {
+          userId: req.user.id,
+          type: 'EXPENSE',
+        };
+        if (refinedIntent.tool === 'spending_summary') {
+          const p = refinedIntent.params.period;
+          if (p && !p.allTime && p.start && p.end) {
+            expenseWhere.date = { gte: p.start, lt: p.end };
+          }
+        } else if (refinedIntent.tool === 'compare_periods') {
+          const { periodA, periodB } = refinedIntent.params;
+          if (periodA?.start && periodB?.start && periodA?.end && periodB?.end) {
+            const minStart = periodA.start < periodB.start ? periodA.start : periodB.start;
+            const maxEnd = periodA.end > periodB.end ? periodA.end : periodB.end;
+            expenseWhere.date = { gte: minStart, lt: maxEnd };
+          }
+        } else if (refinedIntent.tool === 'explain_spike') {
+          const target = refinedIntent.params.target;
+          if (target?.start && target?.end) {
+            const targetCivil = toCivil(target.start);
+            const baselineStart = fromCivil(targetCivil.year, targetCivil.monthIndex - 6, 1);
+            expenseWhere.date = { gte: baselineStart, lt: target.end };
+          }
+        }
+
         const expenses = await prisma.expense.findMany({
-          where: {
-            userId: req.user.id,
-            type: 'EXPENSE',
-            date: { gte: lookbackStart },
-          },
+          where: expenseWhere,
           select: {
             id: true,
             amount: true,
@@ -225,16 +268,25 @@ const registerCopilotRoutes = (app, { prisma, authenticateToken, getNow }) => {
             type: true,
             categoryId: true,
             category: { select: { id: true, name: true, icon: true } },
-            splits: { select: { amount: true, categoryId: true, isReimbursable: true } },
+            tags: { select: { tagId: true, tag: { select: { id: true, name: true } } } },
+            splits: {
+              select: {
+                amount: true,
+                categoryId: true,
+                note: true,
+                isReimbursable: true,
+                category: { select: { id: true, name: true } },
+              },
+            },
           },
         });
 
-        if (intent.tool === 'compare_periods') {
-          result = runComparePeriodsTool({ expenses, params: intent.params });
-        } else if (intent.tool === 'explain_spike') {
-          result = runExplainSpikeTool({ expenses, params: intent.params });
+        if (refinedIntent.tool === 'compare_periods') {
+          result = runComparePeriodsTool({ expenses, params: refinedIntent.params });
+        } else if (refinedIntent.tool === 'explain_spike') {
+          result = runExplainSpikeTool({ expenses, params: refinedIntent.params });
         } else {
-          result = runSpendingSummaryTool({ expenses, params: intent.params });
+          result = runSpendingSummaryTool({ expenses, params: refinedIntent.params });
         }
       }
 
