@@ -20,6 +20,7 @@ const {
   runComparePeriodsTool,
   runExplainSpikeTool,
   runLoanPrepaymentTool,
+  runSpendingSummaryTool,
 } = require('../../src/lib/copilot');
 const { parseQuickEntryText } = require('../../src/lib/quickEntry');
 
@@ -373,4 +374,201 @@ Total 1,50,000.00 2,00,373.73
   assert.equal(r2.holdings[0].investedAmount, 65000);
   assert.equal(r2.holdings[0].currentValue, 90123.73);
   assert.equal(r2.holdings[1].currentValue, 110250);
+});
+
+test('Copilot accurately answers all-time category/topic questions like "how much in total have I spent on home decor till now?"', () => {
+  const now = new Date('2027-01-01T15:00:00.000Z');
+  const catalog = {
+    categories: [
+      { id: 'cat-bills', name: 'Bills & Utilities', type: 'EXPENSE' },
+      { id: 'cat-food', name: 'Food & Dining', type: 'EXPENSE' },
+      { id: 'cat-decor', name: 'Home Decor', type: 'EXPENSE' },
+      { id: 'cat-shop', name: 'Shopping', type: 'EXPENSE' },
+    ],
+    merchants: [
+      { id: 'm-swiggy', name: 'Swiggy', aliases: ['BUNDL TECHNOLOGIES'] },
+      { id: 'm-ikea', name: 'Ikea', aliases: ['IKEA INDIA'] },
+    ],
+    tags: [{ id: 'tag-goa', name: 'GoaTrip' }],
+  };
+
+  const expenses = [
+    {
+      id: 'e1',
+      type: 'EXPENSE',
+      amount: '700',
+      merchant: 'BESCOM',
+      note: 'Electricity',
+      date: '2027-01-01T08:00:00Z',
+      categoryId: 'cat-bills',
+      category: { id: 'cat-bills', name: 'Bills & Utilities' },
+      tags: [],
+      splits: [],
+    },
+    {
+      id: 'e2',
+      type: 'EXPENSE',
+      amount: '85',
+      merchant: 'Chai Point',
+      note: 'Tea',
+      date: '2027-01-01T09:00:00Z',
+      categoryId: 'cat-food',
+      category: { id: 'cat-food', name: 'Food & Dining' },
+      tags: [],
+      splits: [],
+    },
+    {
+      id: 'e3',
+      type: 'EXPENSE',
+      amount: '12500',
+      merchant: 'Ikea',
+      note: 'Floor lamp & curtains',
+      date: '2025-11-10T10:00:00Z',
+      categoryId: 'cat-decor',
+      category: { id: 'cat-decor', name: 'Home Decor' },
+      tags: [],
+      splits: [],
+    },
+    {
+      id: 'e4',
+      type: 'EXPENSE',
+      amount: '8000',
+      merchant: 'Pepperfry',
+      note: 'Wall shelves',
+      date: '2026-06-14T10:00:00Z',
+      categoryId: 'cat-decor',
+      category: { id: 'cat-decor', name: 'Home Decor' },
+      tags: [],
+      splits: [],
+    },
+    {
+      // Split expense under Shopping where ₹2,500 personal share is Home Decor
+      id: 'e5',
+      type: 'EXPENSE',
+      amount: '6000',
+      merchant: 'Amazon',
+      note: 'Mixed household order',
+      date: '2026-12-05T10:00:00Z',
+      categoryId: 'cat-shop',
+      category: { id: 'cat-shop', name: 'Shopping' },
+      tags: [],
+      splits: [
+        { amount: '2500', categoryId: 'cat-decor', isReimbursable: false, category: { id: 'cat-decor', name: 'Home Decor' } },
+        { amount: '3500', categoryId: 'cat-shop', isReimbursable: false, category: { id: 'cat-shop', name: 'Shopping' } },
+      ],
+    },
+    {
+      id: 'e6',
+      type: 'EXPENSE',
+      amount: '4500',
+      merchant: 'IndiGo',
+      note: 'Flight',
+      date: '2026-09-01T10:00:00Z',
+      categoryId: 'cat-shop',
+      category: { id: 'cat-shop', name: 'Shopping' },
+      tags: [{ tagId: 'tag-goa', tag: { id: 'tag-goa', name: 'GoaTrip' } }],
+      splits: [],
+    },
+  ];
+
+  // 1. With user catalog (exact category match + all-time timeframe)
+  const intentWithCatalog = classifyIntent(
+    'how much in total have I spent on home decor till now?',
+    now,
+    catalog
+  );
+  assert.equal(intentWithCatalog.tool, 'spending_summary');
+  assert.equal(intentWithCatalog.params.period.allTime, true);
+  assert.equal(intentWithCatalog.params.filter.kind, 'category');
+  assert.equal(intentWithCatalog.params.filter.phrase, 'Home Decor');
+
+  const resWithCatalog = runSpendingSummaryTool({ expenses, params: intentWithCatalog.params });
+  // 12,500 + 8,000 + 2,500 (split) = 23,000 across 3 transactions
+  assert.match(resWithCatalog.answer, /all logged time/i);
+  assert.match(resWithCatalog.answer, /23,000/);
+  assert.match(resWithCatalog.answer, /3/);
+  assert.doesNotMatch(resWithCatalog.answer, /Bills & Utilities/);
+  assert.doesNotMatch(resWithCatalog.answer, /Food & Dining/);
+  assert.equal(resWithCatalog.metrics[0].label, 'All-time Total');
+  assert.equal(resWithCatalog.metrics[0].value, '₹23,000');
+  assert.equal(resWithCatalog.metrics[1].value, '3');
+  assert.equal(resWithCatalog.table.columns[0], 'Merchant / Item');
+
+  // 2. Without catalog (dynamic NL topic extraction still works & matches "Home & Decor" too)
+  const intentNoCatalog = classifyIntent(
+    'how much in total have I spent on home decor till now?',
+    now
+  );
+  assert.equal(intentNoCatalog.params.period.allTime, true);
+  assert.equal(intentNoCatalog.params.filter.kind, 'topic');
+  assert.equal(intentNoCatalog.params.filter.normPhrase, 'home decor');
+  const resNoCatalog = runSpendingSummaryTool({
+    expenses: [
+      ...expenses.slice(0, 2),
+      {
+        id: 'e-amp',
+        type: 'EXPENSE',
+        amount: '5500',
+        merchant: 'Home Centre',
+        date: '2026-08-01T10:00:00Z',
+        category: { name: 'Home & Decor' },
+        tags: [],
+        splits: [],
+      },
+    ],
+    params: intentNoCatalog.params,
+  });
+  assert.match(resNoCatalog.answer, /5,500/);
+  assert.equal(resNoCatalog.metrics[1].value, '1');
+
+  // 3. Zero-match topic never leaks unrelated categories
+  const resEmpty = runSpendingSummaryTool({
+    expenses: expenses.slice(0, 2), // only Bills & Food
+    params: intentWithCatalog.params,
+  });
+  assert.match(resEmpty.answer, /no expenses matched/i);
+  assert.equal(resEmpty.metrics[0].value, '₹0');
+  assert.equal(resEmpty.metrics[1].value, '0');
+  assert.equal(resEmpty.table, null);
+
+  // 4. Tag query (#GoaTrip till now)
+  const tagIntent = classifyIntent('how much did I spend on #GoaTrip till now?', now, catalog);
+  assert.equal(tagIntent.params.period.allTime, true);
+  assert.equal(tagIntent.params.filter.kind, 'tag');
+  const tagRes = runSpendingSummaryTool({ expenses, params: tagIntent.params });
+  assert.match(tagRes.answer, /4,500/);
+  assert.equal(tagRes.metrics[1].value, '1');
+
+  // 5. Explicit year, month+year, rolling months, and unfiltered comparison
+  const yrIntent = classifyIntent('how much did I spend on home decor in 2026?', now, catalog);
+  assert.equal(yrIntent.params.period.label, '2026');
+  assert.equal(yrIntent.params.period.allTime, undefined);
+  const yrRes = runSpendingSummaryTool({ expenses, params: yrIntent.params });
+  // Only 2026 items: 8,000 + 2,500 = 10,500 (excludes 2025-11 12,500)
+  assert.match(yrRes.answer, /10,500/);
+
+  const monthYrIntent = classifyIntent('how much did I spend on home decor in November 2025?', now, catalog);
+  assert.equal(monthYrIntent.params.period.label, '2025-11');
+
+  const rollingIntent = classifyIntent('how much did I spend on home decor in the last 6 months?', now, catalog);
+  assert.equal(rollingIntent.params.period.label, 'Last 6 months');
+
+  const unfilteredCompare = classifyIntent('Compare this month vs last month spending', now, catalog);
+  assert.equal(unfilteredCompare.tool, 'compare_periods');
+  assert.equal(unfilteredCompare.params.filter, null);
+
+  const filteredCompare = classifyIntent('Compare this month vs last month on Home Decor', now, catalog);
+  assert.equal(filteredCompare.tool, 'compare_periods');
+  assert.equal(filteredCompare.params.filter.phrase, 'Home Decor');
+});
+
+test('Copilot route loads user catalog, includes tags/splits, and omits date cutoff for all-time queries', () => {
+  const root = path.join(__dirname, '..', '..');
+  const routeSrc = fs.readFileSync(path.join(root, 'src/routes/copilot.js'), 'utf8');
+
+  assert.match(routeSrc, /prisma\.category\.findMany/);
+  assert.match(routeSrc, /prisma\.merchant\.findMany/);
+  assert.match(routeSrc, /prisma\.tag\.findMany/);
+  assert.match(routeSrc, /!p\.allTime/);
+  assert.match(routeSrc, /tags:\s*\{\s*select:/);
 });

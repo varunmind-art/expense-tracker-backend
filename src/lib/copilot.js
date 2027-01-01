@@ -117,6 +117,50 @@ const MONTH_NAME_MAP = {
   dec: 11,
 };
 
+const MONTH_PATTERN = Object.keys(MONTH_NAME_MAP).join('|');
+
+const MONTH_SHORT_LABELS = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+const escapeRegExp = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const normalizeText = (value) =>
+  String(value || '')
+    .toLowerCase()
+    .replace(/&/g, ' ')
+    .replace(/[^a-z0-9#]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const TOPIC_STOPWORDS = new Set([
+  'a', 'an', 'the', 'my', 'our', 'your', 'i', 'me', 'have', 'has', 'had', 'did',
+  'do', 'does', 'is', 'are', 'was', 'were', 'be', 'been', 'in', 'on', 'at', 'for',
+  'to', 'of', 'by', 'with', 'from', 'into', 'about', 'and', 'or', 'vs', 'versus',
+  'how', 'what', 'why', 'when', 'where', 'which', 'compare', 'compared', 'show',
+  'tell', 'give', 'total', 'all', 'any', 'much', 'many', 'more', 'most', 'spent',
+  'spend', 'spending', 'expense', 'expenses', 'money', 'paid', 'pay', 'cost',
+  'costs', 'outflow', 'transaction', 'transactions', 'everything', 'overall',
+  'ever', 'altogether', 'higher', 'lower', 'average', 'normal', 'usual',
+  'monthly', 'daily', 'weekly', 'yearly', 'annual', 'month', 'months', 'year',
+  'years', 'week', 'weeks', 'day', 'days', 'today', 'yesterday', 'this', 'last',
+  'past', 'previous', 'current', 'now', 'till', 'until', 'far', 'so', 'date',
+  'time', 'ytd', 'lifetime', 'right', 'currently', 'yet',
+]);
+
+const tokenizeMeaningful = (value) =>
+  normalizeText(value)
+    .replace(/#/g, '')
+    .split(' ')
+    .filter((tok) => tok.length >= 2 && !TOPIC_STOPWORDS.has(tok));
+
+const containsWholePhrase = (normalizedHaystack, normalizedNeedle) => {
+  if (!normalizedHaystack || !normalizedNeedle) return false;
+  const re = new RegExp(`(?:^| )${escapeRegExp(normalizedNeedle)}(?: |$)`);
+  return re.test(normalizedHaystack);
+};
+
 const quarterWindow = (year, q) => {
   const startMonth = (q - 1) * 3;
   const start = fromCivil(year, startMonth, 1);
@@ -124,11 +168,22 @@ const quarterWindow = (year, q) => {
   return { label: `Q${q} ${year}`, start, end };
 };
 
-const resolveMonthByName = (nameLower, now) => {
+const yearWindow = (year) => ({
+  label: String(year),
+  start: fromCivil(year, 0, 1),
+  end: fromCivil(year + 1, 0, 1),
+});
+
+const resolveMonthByName = (nameLower, now, explicitYear = null) => {
   const nowCivil = toCivil(new Date(now));
   const mIdx = MONTH_NAME_MAP[nameLower];
   if (mIdx === undefined) return null;
-  const year = mIdx > nowCivil.monthIndex ? nowCivil.year - 1 : nowCivil.year;
+  let year;
+  if (Number.isInteger(explicitYear)) {
+    year = explicitYear;
+  } else {
+    year = mIdx > nowCivil.monthIndex ? nowCivil.year - 1 : nowCivil.year;
+  }
   const range = monthRangeForInstant(fromCivil(year, mIdx, 1));
   return {
     label: range.label,
@@ -137,34 +192,245 @@ const resolveMonthByName = (nameLower, now) => {
   };
 };
 
-const extractFilterKeyword = (question) => {
-  const q = question.toLowerCase();
-  const knownFilters = [
-    ['food delivery', ['food', 'dining', 'swiggy', 'zomato']],
-    ['swiggy', ['swiggy']],
-    ['zomato', ['zomato']],
-    ['groceries', ['grocer', 'blinkit', 'zepto', 'bigbasket', 'dmart']],
-    ['dining', ['food', 'dining', 'restaurant', 'cafe', 'swiggy', 'zomato']],
-    ['food', ['food', 'dining', 'swiggy', 'zomato']],
-    ['transport', ['transport', 'uber', 'ola', 'fuel', 'petrol', 'cab', 'travel']],
-    ['travel', ['travel', 'flight', 'indigo', 'hotel', 'irctc', 'trip']],
-    ['shopping', ['shopping', 'amazon', 'flipkart', 'myntra']],
-    ['utilities', ['utilities', 'bill', 'electricity', 'recharge', 'broadband']],
-    ['entertainment', ['entertainment', 'netflix', 'spotify', 'movie']],
-    ['healthcare', ['health', 'medical', 'pharmacy', 'hospital']],
+const extractMonthMentions = (questionLower) => {
+  const re = new RegExp(`\\b(${MONTH_PATTERN})(?:\\s+'?(\\d{2,4}))?\\b`, 'gi');
+  const seen = new Set();
+  const mentions = [];
+  let m;
+  while ((m = re.exec(questionLower)) !== null) {
+    const name = m[1].toLowerCase();
+    let year = null;
+    if (m[2]) {
+      const parsed = Number(m[2]);
+      if (m[2].length === 2 && parsed >= 15 && parsed <= 40) {
+        year = 2000 + parsed;
+      } else if (m[2].length === 4 && parsed >= 2000 && parsed <= 2099) {
+        year = parsed;
+      }
+    }
+    const key = `${name}:${year ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    mentions.push({ name, year });
+  }
+  return mentions;
+};
+
+const KNOWN_SYNONYM_FILTERS = [
+  ['food delivery', ['food delivery', 'food', 'dining', 'swiggy', 'zomato']],
+  ['swiggy', ['swiggy']],
+  ['zomato', ['zomato']],
+  ['groceries', ['grocer', 'blinkit', 'zepto', 'bigbasket', 'dmart']],
+  ['dining', ['food', 'dining', 'restaurant', 'cafe', 'swiggy', 'zomato']],
+  ['food', ['food', 'dining', 'swiggy', 'zomato']],
+  ['transport', ['transport', 'uber', 'ola', 'fuel', 'petrol', 'cab', 'travel']],
+  ['travel', ['travel', 'flight', 'indigo', 'hotel', 'irctc', 'trip']],
+  ['shopping', ['shopping', 'amazon', 'flipkart', 'myntra']],
+  ['utilities', ['utilities', 'bill', 'electricity', 'recharge', 'broadband']],
+  ['entertainment', ['entertainment', 'netflix', 'spotify', 'movie']],
+  ['healthcare', ['health', 'medical', 'pharmacy', 'hospital']],
+];
+
+const stripTemporalAndFillerClauses = (rawCandidate) => {
+  let text = String(rawCandidate || '')
+    .replace(/[?!.,;:]+$/g, '')
+    .trim();
+
+  // Strip comparison tail ("in Q3 vs Q4", "vs last month", "compared to ...")
+  text = text.replace(/\b(?:vs|versus|compared\s+to)\b.*$/i, '').trim();
+
+  const trailingPatterns = [
+    /\s+\b(?:in|for|during|over|from|since)\s+(?:the\s+)?(?:last|past|this|previous|current)\s+(?:\d+\s+)?(?:months?|weeks?|years?|days?)\b.*$/i,
+    /\s+\b(?:in|for|during|over|from|since)\s+q[1-4](?:\s+\d{4})?\b.*$/i,
+    new RegExp(`\\s+\\b(?:in|for|during|from|since)\\s+(?:${MONTH_PATTERN})(?:\\s+'?\\d{2,4})?\\b.*$`, 'i'),
+    /\s+\b(?:in|for|during|from|since)\s+20\d{2}(?:-(?:0[1-9]|1[0-2]))?\b.*$/i,
+    /\s+\b(?:till|until|up\s*to)\s+(?:now|today|date)\b.*$/i,
+    /\s+\b(?:so\s+far|all[\s-]*time|in\s+total|overall|altogether|to\s+date|ever|lifetime|yet|right\s+now|currently)\b.*$/i,
+    /\s+\b(?:this|last|past|previous|current)\s+(?:\d+\s+)?(?:months?|weeks?|years?|days?)\b.*$/i,
+    /\s+\b(?:ytd|year\s+to\s+date|today|yesterday)\b.*$/i,
+    new RegExp(`\\s+\\b(?:${MONTH_PATTERN})(?:\\s+'?\\d{2,4})?\\b$`, 'i'),
+    /\s+\b20\d{2}(?:-(?:0[1-9]|1[0-2]))?\b$/,
   ];
-  for (const [phrase, terms] of knownFilters) {
-    if (q.includes(phrase)) {
-      return { phrase, terms };
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const pat of trailingPatterns) {
+      const next = text.replace(pat, '').trim();
+      if (next !== text) {
+        text = next;
+        changed = true;
+      }
     }
   }
+
+  // Strip leading determiners / possessives / prepositions ("my home decor" -> "home decor")
+  text = text.replace(/^(?:on|for|at|towards?|to|in)\s+/i, '').trim();
+  text = text.replace(/^(?:my|our|the|a|an|all|total|any)\s+/i, '').trim();
+  // Strip trailing dangling prepositions
+  text = text.replace(/\s+(?:in|on|for|at|to|of|from|during|since)$/i, '').trim();
+
+  return text;
+};
+
+const isTemporalOrGenericPhrase = (phrase) => {
+  const norm = normalizeText(phrase).replace(/#/g, '').trim();
+  if (!norm || norm.length < 2) return true;
+  if (/^20\d{2}(?:\s+\d{2})?$/.test(norm)) return true;
+  if (/^q[1-4](?:\s+20\d{2})?$/.test(norm)) return true;
+  if (MONTH_NAME_MAP[norm] !== undefined) return true;
+  const tokens = norm.split(' ').filter(Boolean);
+  return tokens.every((t) => TOPIC_STOPWORDS.has(t) || MONTH_NAME_MAP[t] !== undefined || /^20\d{2}$/.test(t));
+};
+
+const extractDynamicTopicPhrase = (question) => {
+  const raw = String(question || '').trim();
+  if (!raw) return null;
+
+  // Explicit hashtag query: "#GoaTrip"
+  const hashMatch = /#([a-z0-9][a-z0-9_-]*)/i.exec(raw);
+  if (hashMatch) {
+    const tagText = hashMatch[1];
+    return {
+      kind: 'tag',
+      phrase: `#${tagText}`,
+      tagIds: [],
+      terms: [normalizeText(tagText)],
+      tokens: tokenizeMeaningful(tagText),
+    };
+  }
+
+  const patterns = [
+    /(?:spent|spend|spending|paid|pay|expenses?|cost|costs|outflow)(?:\s+(?:in\s+total|overall|so\s+far|altogether))?\s+(?:on|for|at|towards?|to)\s+(.+)/i,
+    /(?:compare\b.+?\b)(?:on|for|at)\s+(.+)/i,
+    /(?:how\s+much(?:\s+in\s+total)?(?:\s+money)?(?:\s+(?:have|did|do)\s+i)?)\s+(?:on|for|at|towards?)\s+(.+)/i,
+    /(?:total|sum)\s+(?:spent\s+)?(?:on|for|at|of)\s+(.+)/i,
+    /(?:spent|spend|spending|expenses?)\s+in\s+(?:the\s+)?(.+)/i,
+    /^(?:what(?:'s|\s+is)\s+)?(?:my\s+)?(?:total\s+|overall\s+|all[\s-]*time\s+)?([a-z0-9][a-z0-9\s&-]{1,40}?)\s+(?:spend|spending|expenses?)(?:\b|$)/i,
+  ];
+
+  for (const pat of patterns) {
+    const m = pat.exec(raw);
+    if (!m || !m[1]) continue;
+    const cleaned = stripTemporalAndFillerClauses(m[1]);
+    if (!cleaned || isTemporalOrGenericPhrase(cleaned)) continue;
+
+    const normPhrase = normalizeText(cleaned).replace(/#/g, '').trim();
+    const tokens = tokenizeMeaningful(cleaned);
+    if (!normPhrase || tokens.length === 0) continue;
+
+    return {
+      kind: 'topic',
+      phrase: cleaned,
+      normPhrase,
+      terms: [normPhrase],
+      tokens,
+    };
+  }
+
   return null;
+};
+
+const extractFilterKeyword = (question, catalog = {}) => {
+  const raw = String(question || '').trim();
+  const normQ = normalizeText(raw);
+  const categories = Array.isArray(catalog?.categories) ? catalog.categories : [];
+  const merchants = Array.isArray(catalog?.merchants) ? catalog.merchants : [];
+  const tags = Array.isArray(catalog?.tags) ? catalog.tags : [];
+
+  // 1. Exact match against user's actual Expense Categories (longest normalized name first)
+  const sortedCategories = [...categories]
+    .filter((c) => c && typeof c.name === 'string' && (!c.type || c.type === 'EXPENSE'))
+    .map((c) => ({ ...c, _norm: normalizeText(c.name) }))
+    .filter((c) => c._norm.length >= 2 && !TOPIC_STOPWORDS.has(c._norm))
+    .sort((a, b) => b._norm.length - a._norm.length);
+
+  for (const cat of sortedCategories) {
+    if (containsWholePhrase(normQ, cat._norm)) {
+      return {
+        kind: 'category',
+        phrase: cat.name,
+        normPhrase: cat._norm,
+        categoryIds: [cat.id],
+        terms: [cat._norm],
+        tokens: tokenizeMeaningful(cat.name),
+      };
+    }
+  }
+
+  // 2. Match against user's actual Tags (explicit #tag or whole phrase)
+  const sortedTags = [...tags]
+    .filter((t) => t && typeof t.name === 'string')
+    .map((t) => ({ ...t, _norm: normalizeText(t.name) }))
+    .filter((t) => t._norm.length >= 2 && !TOPIC_STOPWORDS.has(t._norm))
+    .sort((a, b) => b._norm.length - a._norm.length);
+
+  for (const tag of sortedTags) {
+    if (
+      containsWholePhrase(normQ, `#${tag._norm}`) ||
+      containsWholePhrase(normQ, tag._norm)
+    ) {
+      return {
+        kind: 'tag',
+        phrase: `#${tag.name}`,
+        normPhrase: tag._norm,
+        tagIds: [tag.id],
+        terms: [tag._norm],
+        tokens: tokenizeMeaningful(tag.name),
+      };
+    }
+  }
+
+  // 3. Match against user's actual Saved Merchants and their aliases (longest first)
+  const sortedMerchants = [...merchants]
+    .filter((m) => m && typeof m.name === 'string')
+    .map((m) => {
+      const aliasNorms = Array.isArray(m.aliases)
+        ? m.aliases.map((a) => normalizeText(a)).filter((a) => a.length >= 2 && !TOPIC_STOPWORDS.has(a))
+        : [];
+      const nameNorm = normalizeText(m.name);
+      return {
+        ...m,
+        _norm: nameNorm,
+        _allTerms: [...new Set([nameNorm, ...aliasNorms].filter((t) => t.length >= 2 && !TOPIC_STOPWORDS.has(t)))],
+      };
+    })
+    .filter((m) => m._allTerms.length > 0)
+    .sort((a, b) => b._norm.length - a._norm.length);
+
+  for (const mer of sortedMerchants) {
+    if (mer._allTerms.some((term) => containsWholePhrase(normQ, term))) {
+      return {
+        kind: 'merchant',
+        phrase: mer.name,
+        normPhrase: mer._norm,
+        terms: mer._allTerms,
+        tokens: tokenizeMeaningful(mer.name),
+      };
+    }
+  }
+
+  // 4. Known semantic synonym clusters (e.g. "food delivery", "groceries")
+  for (const [phrase, terms] of KNOWN_SYNONYM_FILTERS) {
+    if (containsWholePhrase(normQ, normalizeText(phrase))) {
+      return {
+        kind: 'synonym',
+        phrase,
+        normPhrase: normalizeText(phrase),
+        terms,
+        tokens: tokenizeMeaningful(phrase),
+      };
+    }
+  }
+
+  // 5. Dynamic natural-language topic extraction (e.g. "spent on home decor till now")
+  return extractDynamicTopicPhrase(raw);
 };
 
 /**
  * Classifies a natural-language question into one of the strict predefined tools.
  */
-const classifyIntent = (question, now = new Date()) => {
+const classifyIntent = (question, now = new Date(), catalog = {}) => {
   const raw = String(question || '').trim();
   const q = raw.toLowerCase();
   const nowCivil = toCivil(new Date(now));
@@ -197,21 +463,19 @@ const classifyIntent = (question, now = new Date()) => {
       params: {
         periodA: quarterWindow(yA, Number(qMatches[0][1])),
         periodB: quarterWindow(yB, Number(qMatches[1][1])),
-        filter: extractFilterKeyword(raw),
+        filter: extractFilterKeyword(raw, catalog),
       },
     };
   }
 
-  const monthRegex = new RegExp(`\\b(${Object.keys(MONTH_NAME_MAP).join('|')})\\b`, 'gi');
-  const monthMatches = [...q.matchAll(monthRegex)].map((m) => m[1].toLowerCase());
-  const uniqueMonthNames = [...new Set(monthMatches)];
+  const monthMentions = extractMonthMentions(q);
 
-  if (uniqueMonthNames.length >= 2 || /\bvs\b|\bversus\b|\bcompare\b/.test(q)) {
+  if (monthMentions.length >= 2 || /\bvs\b|\bversus\b|\bcompare\b/.test(q)) {
     let periodA;
     let periodB;
-    if (uniqueMonthNames.length >= 2) {
-      periodA = resolveMonthByName(uniqueMonthNames[0], now);
-      periodB = resolveMonthByName(uniqueMonthNames[1], now);
+    if (monthMentions.length >= 2) {
+      periodA = resolveMonthByName(monthMentions[0].name, now, monthMentions[0].year);
+      periodB = resolveMonthByName(monthMentions[1].name, now, monthMentions[1].year);
     } else {
       const curRange = monthRangeForInstant(now);
       const prevRange = monthRangeForInstant(new Date(curRange.start.getTime() - 1000));
@@ -223,7 +487,7 @@ const classifyIntent = (question, now = new Date()) => {
       params: {
         periodA,
         periodB,
-        filter: extractFilterKeyword(raw),
+        filter: extractFilterKeyword(raw, catalog),
       },
     };
   }
@@ -231,9 +495,9 @@ const classifyIntent = (question, now = new Date()) => {
   // 3. Spending Anomaly / Spike Explanation
   if (/why.*(?:high|higher|more|spike|jump|expensive|increase)|what\s+happened|spike|unusual/.test(q)) {
     let target;
-    if (uniqueMonthNames.length >= 1) {
-      target = resolveMonthByName(uniqueMonthNames[0], now);
-    } else if (/last\s+month/.test(q)) {
+    if (monthMentions.length >= 1) {
+      target = resolveMonthByName(monthMentions[0].name, now, monthMentions[0].year);
+    } else if (/last\s+month|previous\s+month/.test(q)) {
       const curRange = monthRangeForInstant(now);
       const prevRange = monthRangeForInstant(new Date(curRange.start.getTime() - 1000));
       target = { label: prevRange.label, start: prevRange.start, end: prevRange.end };
@@ -263,17 +527,50 @@ const classifyIntent = (question, now = new Date()) => {
     };
   }
 
-  // 6. General Spending Summary (single quarter, single month, or current month)
+  // 6. General Spending Summary (quarter, explicit month, rolling window, year, all-time, or current month)
   let period;
+  const isoMonthMatch = /\b(20\d{2})-(0[1-9]|1[0-2])\b/.exec(q);
+  const lastNMonthsMatch = /\b(?:last|past)\s+(\d{1,2})\s+months?\b/i.exec(q);
+  const explicitYearMatch = /\b(?:in|for|during)\s+(20\d{2})\b/i.exec(q) || /\b(20[1-3]\d)\b/.exec(q);
+  const hasAllTimeCue =
+    /\b(?:till\s+now|until\s+now|up\s*to\s+now|so\s+far|all[\s-]*time|ever|overall|since\s+(?:the\s+)?(?:beginning|start)|lifetime|to\s+date|in\s+total|altogether)\b/i.test(
+      q
+    );
+
   if (qMatches.length === 1) {
     const yr = qMatches[0][2] ? Number(qMatches[0][2]) : nowCivil.year;
     period = quarterWindow(yr, Number(qMatches[0][1]));
-  } else if (uniqueMonthNames.length >= 1) {
-    period = resolveMonthByName(uniqueMonthNames[0], now);
-  } else if (/last\s+month/.test(q)) {
+  } else if (isoMonthMatch) {
+    const range = monthRangeForInstant(
+      fromCivil(Number(isoMonthMatch[1]), Number(isoMonthMatch[2]) - 1, 1)
+    );
+    period = { label: range.label, start: range.start, end: range.end };
+  } else if (monthMentions.length >= 1) {
+    period = resolveMonthByName(monthMentions[0].name, now, monthMentions[0].year);
+  } else if (lastNMonthsMatch) {
+    const n = Math.max(1, Math.min(60, Number(lastNMonthsMatch[1])));
+    const curRange = monthRangeForInstant(now);
+    const start = fromCivil(nowCivil.year, nowCivil.monthIndex - (n - 1), 1);
+    period = {
+      label: `Last ${n} month${n === 1 ? '' : 's'}`,
+      start,
+      end: curRange.end,
+    };
+  } else if (/\b(?:last|previous)\s+month\b/.test(q)) {
     const curRange = monthRangeForInstant(now);
     const prevRange = monthRangeForInstant(new Date(curRange.start.getTime() - 1000));
     period = { label: prevRange.label, start: prevRange.start, end: prevRange.end };
+  } else if (/\b(?:this|current)\s+month\b/.test(q)) {
+    const curRange = monthRangeForInstant(now);
+    period = { label: curRange.label, start: curRange.start, end: curRange.end };
+  } else if (/\b(?:this\s+year|ytd|year\s+to\s+date)\b/.test(q)) {
+    period = yearWindow(nowCivil.year);
+  } else if (/\b(?:last|previous)\s+year\b/.test(q)) {
+    period = yearWindow(nowCivil.year - 1);
+  } else if (explicitYearMatch) {
+    period = yearWindow(Number(explicitYearMatch[1]));
+  } else if (hasAllTimeCue) {
+    period = { label: 'All-time', allTime: true, start: null, end: null };
   } else {
     const curRange = monthRangeForInstant(now);
     period = { label: curRange.label, start: curRange.start, end: curRange.end };
@@ -283,25 +580,121 @@ const classifyIntent = (question, now = new Date()) => {
     tool: 'spending_summary',
     params: {
       period,
-      filter: extractFilterKeyword(raw),
+      filter: extractFilterKeyword(raw, catalog),
     },
   };
 };
 
+const textMatchesFilter = (normHay, filter) => {
+  if (!normHay || !filter) return false;
+  if (filter.kind === 'synonym') {
+    return (filter.terms || []).some((term) => normHay.includes(normalizeText(term)));
+  }
+  if (filter.normPhrase && containsWholePhrase(normHay, filter.normPhrase)) {
+    return true;
+  }
+  if (Array.isArray(filter.terms) && filter.terms.some((t) => containsWholePhrase(normHay, t))) {
+    return true;
+  }
+  if (Array.isArray(filter.tokens) && filter.tokens.length >= 2) {
+    return filter.tokens.every((tok) => normHay.includes(tok));
+  }
+  if (Array.isArray(filter.tokens) && filter.tokens.length === 1) {
+    const tok = filter.tokens[0];
+    return containsWholePhrase(normHay, tok) || (tok.length >= 4 && normHay.includes(tok));
+  }
+  return false;
+};
+
 const matchesKeywordFilter = (expense, filter) => {
-  if (!filter || !Array.isArray(filter.terms)) return true;
-  const hay = [
-    expense.merchant || '',
-    expense.note || '',
-    expense.category?.name || '',
+  if (!filter) return true;
+
+  if (
+    filter.kind === 'category' &&
+    Array.isArray(filter.categoryIds) &&
+    filter.categoryIds.length > 0 &&
+    filter.categoryIds.includes(expense.categoryId)
+  ) {
+    return true;
+  }
+
+  const expenseTags = Array.isArray(expense.tags) ? expense.tags : [];
+  if (filter.kind === 'tag') {
+    if (
+      Array.isArray(filter.tagIds) &&
+      filter.tagIds.length > 0 &&
+      expenseTags.some((t) => filter.tagIds.includes(t.tagId || t.tag?.id || t.id))
+    ) {
+      return true;
+    }
+    const tagNorms = expenseTags
+      .map((t) => normalizeText(t.tag?.name || t.name || ''))
+      .filter(Boolean);
+    if (tagNorms.some((tn) => (filter.terms || []).includes(tn))) {
+      return true;
+    }
+  }
+
+  const catNorm = normalizeText(expense.category?.name || '');
+  const merchNorm = normalizeText(expense.merchant || '');
+  const noteNorm = normalizeText(expense.note || '');
+  const tagNorm = expenseTags
+    .map((t) => normalizeText(t.tag?.name || t.name || ''))
+    .filter(Boolean)
+    .join(' ');
+
+  if (filter.kind === 'merchant') {
+    const merchantHay = [merchNorm, noteNorm].filter(Boolean).join(' ');
+    return textMatchesFilter(merchantHay, filter);
+  }
+
+  const fullHay = [catNorm, merchNorm, noteNorm, tagNorm].filter(Boolean).join(' ');
+  return textMatchesFilter(fullHay, filter);
+};
+
+const splitMatchesFilter = (split, filter) => {
+  if (!filter || !split) return false;
+  if (
+    filter.kind === 'category' &&
+    Array.isArray(filter.categoryIds) &&
+    filter.categoryIds.includes(split.categoryId)
+  ) {
+    return true;
+  }
+  const splitHay = [
+    normalizeText(split.category?.name || ''),
+    normalizeText(split.note || ''),
   ]
-    .join(' ')
-    .toLowerCase();
-  return filter.terms.some((term) => hay.includes(term));
+    .filter(Boolean)
+    .join(' ');
+  return textMatchesFilter(splitHay, filter);
+};
+
+/**
+ * Returns the personal expense share in paise attributable to `filter` (split-aware).
+ */
+const matchedExpensePaise = (expense, filter = null) => {
+  if (!filter) return personalExpensePaise(expense);
+
+  const splits = Array.isArray(expense.splits) ? expense.splits : [];
+  if (splits.length > 0) {
+    const matchingSplits = splits.filter(
+      (s) => !s.isReimbursable && splitMatchesFilter(s, filter)
+    );
+    if (matchingSplits.length > 0) {
+      return matchingSplits.reduce((sum, s) => sum + toPaise(s.amount), 0);
+    }
+  }
+
+  if (!matchesKeywordFilter(expense, filter)) return 0;
+  return personalExpensePaise(expense);
 };
 
 const filterByWindow = (expenses, window) => {
   if (!window) return [];
+  if (window.allTime) {
+    return (expenses || []).filter((e) => e && (!e.type || e.type === 'EXPENSE'));
+  }
   const startMs = new Date(window.start).getTime();
   const endMs = new Date(window.end).getTime();
   return (expenses || []).filter((e) => {
@@ -315,8 +708,7 @@ const sumExpensesPaise = (expenses, filter = null) => {
   let totalPaise = 0;
   let count = 0;
   for (const e of expenses || []) {
-    if (filter && !matchesKeywordFilter(e, filter)) continue;
-    const share = personalExpensePaise(e);
+    const share = matchedExpensePaise(e, filter);
     if (share > 0) {
       totalPaise += share;
       count += 1;
@@ -618,30 +1010,112 @@ const runCashflowTool = ({ cashflow, bills }) => {
   };
 };
 
+const formatMonthShortYear = (instant) => {
+  const civil = toCivil(new Date(instant));
+  return `${MONTH_SHORT_LABELS[civil.monthIndex]} ${civil.year}`;
+};
+
 const runSpendingSummaryTool = ({ expenses = [], params }) => {
   const { period, filter } = params;
   const rows = filterByWindow(expenses, period);
-  const { totalPaise, count } = sumExpensesPaise(rows, filter);
   const byCat = new Map();
+  const byMerchant = new Map();
+  let totalPaise = 0;
+  let count = 0;
+  let earliestMs = Infinity;
+  let latestMs = -Infinity;
 
   for (const e of rows) {
-    if (filter && !matchesKeywordFilter(e, filter)) continue;
-    const share = personalExpensePaise(e);
+    const share = matchedExpensePaise(e, filter);
     if (share <= 0) continue;
-    const name = e.category?.name || 'Other';
-    byCat.set(name, (byCat.get(name) || 0) + share);
+
+    totalPaise += share;
+    count += 1;
+
+    const ms = new Date(e.date).getTime();
+    if (Number.isFinite(ms)) {
+      if (ms < earliestMs) earliestMs = ms;
+      if (ms > latestMs) latestMs = ms;
+    }
+
+    const catName =
+      filter?.kind === 'category' && filter.phrase && !filter.categoryIds?.includes(e.categoryId)
+        ? filter.phrase
+        : e.category?.name || 'Other';
+    const curCat = byCat.get(catName) || { paise: 0, count: 0 };
+    curCat.paise += share;
+    curCat.count += 1;
+    byCat.set(catName, curCat);
+
+    const merchLabel = (e.merchant || e.note || e.category?.name || 'Unlabeled').trim();
+    const curMerch = byMerchant.get(merchLabel) || { paise: 0, count: 0 };
+    curMerch.paise += share;
+    curMerch.count += 1;
+    byMerchant.set(merchLabel, curMerch);
   }
 
   const topCats = [...byCat.entries()]
-    .map(([name, paise]) => ({ name, spent: fromPaise(paise) }))
+    .map(([name, info]) => ({ name, spent: fromPaise(info.paise), count: info.count }))
     .sort((a, b) => b.spent - a.spent)
-    .slice(0, 5);
+    .slice(0, 6);
+
+  const topMerchants = [...byMerchant.entries()]
+    .map(([name, info]) => ({ name, spent: fromPaise(info.paise), count: info.count }))
+    .sort((a, b) => b.spent - a.spent)
+    .slice(0, 6);
 
   const total = fromPaise(totalPaise);
   const subject = filter ? filter.phrase : 'expenses';
-  const answer =
-    `In **${period.label}**, your **${subject}** totalled **${formatInr(total)}** across **${count}** transactions.` +
-    (topCats[0] ? ` Top category: **${topCats[0].name}** (${formatInr(topCats[0].spent)}).` : '');
+  const spanSuffix =
+    period.allTime && Number.isFinite(earliestMs) && Number.isFinite(latestMs)
+      ? (() => {
+          const fromLabel = formatMonthShortYear(earliestMs);
+          const toLabel = formatMonthShortYear(latestMs);
+          return fromLabel === toLabel ? ` (${fromLabel})` : ` (${fromLabel} – ${toLabel})`;
+        })()
+      : '';
+  const periodPhrase = period.allTime
+    ? `Across **all logged time**${spanSuffix}`
+    : `In **${period.label}**`;
+
+  const showMerchantBreakdown = Boolean(filter && topCats.length <= 1 && topMerchants.length > 0);
+
+  let answer;
+  if (count === 0 && filter) {
+    answer = `${periodPhrase}, no expenses matched **${subject}** (**₹0** across **0** transactions).`;
+  } else if (filter) {
+    answer =
+      `${periodPhrase}, you spent **${formatInr(total)}** on **${subject}** across **${count}** transaction${count === 1 ? '' : 's'}.` +
+      (showMerchantBreakdown && topMerchants[0]
+        ? ` Top merchant/item: **${topMerchants[0].name}** (${formatInr(topMerchants[0].spent)}).`
+        : topCats[0]
+          ? ` Top category: **${topCats[0].name}** (${formatInr(topCats[0].spent)}).`
+          : '');
+  } else {
+    answer =
+      `${periodPhrase}, your **expenses** totalled **${formatInr(total)}** across **${count}** transaction${count === 1 ? '' : 's'}.` +
+      (topCats[0] ? ` Top category: **${topCats[0].name}** (${formatInr(topCats[0].spent)}).` : '');
+  }
+
+  const thirdMetric =
+    count === 0
+      ? { label: filter ? 'Matched' : 'Top Category', value: 'None' }
+      : showMerchantBreakdown
+        ? { label: 'Top Merchant', value: topMerchants[0]?.name || 'N/A' }
+        : { label: 'Top Category', value: topCats[0]?.name || 'N/A' };
+
+  const table =
+    count === 0
+      ? null
+      : showMerchantBreakdown
+        ? {
+            columns: ['Merchant / Item', 'Transactions', 'Personal Spend'],
+            rows: topMerchants.map((m) => [m.name, String(m.count), formatInr(m.spent)]),
+          }
+        : {
+            columns: ['Category', 'Transactions', 'Personal Spend'],
+            rows: topCats.map((c) => [c.name, String(c.count), formatInr(c.spent)]),
+          };
 
   return {
     toolUsed: 'spending_summary',
@@ -649,16 +1123,18 @@ const runSpendingSummaryTool = ({ expenses = [], params }) => {
     metrics: [
       { label: `${period.label} Total`, value: formatInr(total) },
       { label: 'Transactions', value: String(count) },
-      { label: 'Top Category', value: topCats[0] ? topCats[0].name : 'N/A' },
+      thirdMetric,
     ],
-    table: {
-      columns: ['Category', 'Personal Spend'],
-      rows: topCats.map((c) => [c.name, formatInr(c.spent)]),
-    },
-    followUps: [
-      `Compare this month vs last month`,
-      `What is my Safe-to-Spend balance?`,
-    ],
+    table,
+    followUps: filter
+      ? [
+          `Compare this month vs last month on ${filter.phrase}`,
+          `What is my Safe-to-Spend balance?`,
+        ]
+      : [
+          `Compare this month vs last month`,
+          `What is my Safe-to-Spend balance?`,
+        ],
   };
 };
 
